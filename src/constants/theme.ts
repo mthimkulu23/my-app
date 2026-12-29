@@ -1,26 +1,49 @@
 /**
- * Below are the colors that are used in the app. The colors are defined in the light and dark mode.
- * There are many other ways to style your app. For example, [Nativewind](https://www.nativewind.dev/), [Tamagui](https://tamagui.dev/), [unistyles](https://unistyl.es/), etc.
+ * gloCOM - Agent edition inspired palette and design tokens.
  */
 
 import '@/global.css';
 
 import { Platform } from 'react-native';
 
+export const GloColors = {
+  blue: '#0082C8',
+  blueDark: '#006BA6',
+  blueHover: '#0A90D6',
+  blueSoft: '#DCEBFF',
+  bluePale: '#EFF7FD',
+  blueBorder: '#B7DAEE',
+  white: '#FFFFFF',
+  surface: '#F7F8FA',
+  surfaceMuted: '#F3F4F6',
+  zebraRow: '#F6F8FA',
+  border: '#DCE3E8',
+  borderLight: '#E9EEF2',
+  text: '#2B343B',
+  textSecondary: '#6F7B85',
+  textMuted: '#98A3AC',
+  online: '#44B944',
+  offline: '#9FA7AE',
+  amber: '#F2A922',
+  danger: '#D9514B',
+  success: '#2E9E47',
+  avatarGray: '#9FA8B2',
+} as const;
+
 export const Colors = {
   light: {
-    text: '#000000',
-    background: '#ffffff',
-    backgroundElement: '#F0F0F3',
-    backgroundSelected: '#E0E1E6',
-    textSecondary: '#60646C',
+    text: GloColors.text,
+    background: GloColors.white,
+    backgroundElement: GloColors.surface,
+    backgroundSelected: GloColors.blueSoft,
+    textSecondary: GloColors.textSecondary,
   },
   dark: {
-    text: '#ffffff',
-    background: '#000000',
-    backgroundElement: '#212225',
-    backgroundSelected: '#2E3135',
-    textSecondary: '#B0B4BA',
+    text: GloColors.text,
+    background: GloColors.white,
+    backgroundElement: GloColors.surface,
+    backgroundSelected: GloColors.blueSoft,
+    textSecondary: GloColors.textSecondary,
   },
 } as const;
 
@@ -28,13 +51,9 @@ export type ThemeColor = keyof typeof Colors.light & keyof typeof Colors.dark;
 
 export const Fonts = Platform.select({
   ios: {
-    /** iOS `UIFontDescriptorSystemDesignDefault` */
     sans: 'system-ui',
-    /** iOS `UIFontDescriptorSystemDesignSerif` */
     serif: 'ui-serif',
-    /** iOS `UIFontDescriptorSystemDesignRounded` */
     rounded: 'ui-rounded',
-    /** iOS `UIFontDescriptorSystemDesignMonospaced` */
     mono: 'ui-monospace',
   },
   default: {
@@ -44,10 +63,10 @@ export const Fonts = Platform.select({
     mono: 'monospace',
   },
   web: {
-    sans: 'var(--font-display)',
-    serif: 'var(--font-serif)',
-    rounded: 'var(--font-rounded)',
-    mono: 'var(--font-mono)',
+    sans: "'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif",
+    serif: 'Georgia, serif',
+    rounded: "'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif",
+    mono: "'Cascadia Code', Consolas, monospace",
   },
 });
 

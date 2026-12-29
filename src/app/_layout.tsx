@@ -38,8 +38,8 @@ function AuthenticatedApp() {
 
   if (loading) {
     return (
-      <View style={{ flex: 1, minHeight: '100%', justifyContent: 'center', alignItems: 'center', backgroundColor: '#050916' }}>
-        <ActivityIndicator size="large" color="#168FD0" />
+      <View style={{ flex: 1, minHeight: '100%', justifyContent: 'center', alignItems: 'center', backgroundColor: '#FFFFFF' }}>
+        <ActivityIndicator size="large" color="#0082C8" />
       </View>
     );
   }

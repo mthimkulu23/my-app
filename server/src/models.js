@@ -25,7 +25,7 @@ const conversationSchema = new mongoose.Schema({
   lastSenderName: { type: String, default: '' },
   lastReadAt: { type: Map, of: Date, default: () => new Map() },
   lastInboundAt: { type: Date, default: null },
-  queueName: { type: String, default: 'OtherInquiries_Queue', trim: true },
+  queueName: { type: String, default: '', trim: true },
   status: { type: String, enum: ['waiting', 'assigned', 'closed'], default: 'waiting' },
   assignedAgentId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   customerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
@@ -85,3 +85,17 @@ const agentShiftSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 export const AgentShift = mongoose.model('AgentShift', agentShiftSchema);
+
+const queueSchema = new mongoose.Schema({
+  name: { type: String, required: true, unique: true, trim: true, maxlength: 80 },
+  description: { type: String, default: '', trim: true, maxlength: 200 },
+  strategy: {
+    type: String,
+    enum: ['Ring All', 'Round Robin', 'Least Recent', 'Callback'],
+    default: 'Ring All',
+  },
+  agentIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+  createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+}, { timestamps: true });
+
+export const Queue = mongoose.model('Queue', queueSchema);

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { KeyboardAvoidingView, Platform, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { apiRequest } from '@/lib/api';
@@ -19,6 +19,14 @@ export function AuthScreen() {
   const [error, setError] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!successMessage) return;
+    const timer = setTimeout(() => {
+      setSuccessMessage('');
+    }, 3500);
+    return () => clearTimeout(timer);
+  }, [successMessage]);
 
   async function submit() {
     setError('');
@@ -94,7 +102,10 @@ export function AuthScreen() {
                   accessibilityLabel="Password"
                   autoCapitalize="none"
                   autoComplete={registering ? 'new-password' : 'current-password'}
-                  onChangeText={setPassword}
+                  onChangeText={(val) => {
+                    setPassword(val);
+                    if (successMessage) setSuccessMessage('');
+                  }}
                   onSubmitEditing={submit}
                   placeholder="Enter your password"
                   placeholderTextColor="#8794AE"

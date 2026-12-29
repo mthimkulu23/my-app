@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import twilio from 'twilio';
 import { z } from 'zod';
-import { AgentShift, CallLog, Conversation, Message, User } from './models.js';
+import { AgentShift, CallLog, Conversation, Message, Queue, User } from './models.js';
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
@@ -33,6 +33,12 @@ if (process.env.NODE_ENV === 'production' && !publicUrl?.startsWith('https://'))
 
 app.disable('x-powered-by');
 app.set('trust proxy', process.env.TRUST_PROXY === 'true' ? 1 : false);
+app.use((req, res, next) => {
+  if (req.headers['access-control-request-private-network']) {
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
+  next();
+});
 app.use(helmet({
   crossOriginResourcePolicy: { policy: 'cross-origin' },
 }));
@@ -509,6 +515,118 @@ app.get('/api/agent-shifts', requireAuth, asyncRoute(async (req, res) => {
     durationMinutes: s.durationMinutes,
     status: s.status,
   })));
+}));
+
+const createQueueSchema = z.object({
+  name: z.string().trim().min(2, 'Queue name must be at least 2 characters').max(80),
+  description: z.string().trim().max(200).optional(),
+  strategy: z.enum(['Ring All', 'Round Robin', 'Least Recent', 'Callback']).optional(),
+});
+
+async function formatQueueList(currentUserId) {
+  const onlineSince = new Date(Date.now() - 90_000);
+  const [queues, onlineUsers, waitingAgg] = await Promise.all([
+    Queue.find().sort({ name: 1 }).lean(),
+    User.find({
+      role: 'agent',
+      'presence.online': true,
+      'presence.lastSeenAt': { $gte: onlineSince },
+    }).select('_id').lean(),
+    Conversation.aggregate([
+      { $match: { status: 'waiting', queueName: { $ne: '' } } },
+      { $group: { _id: '$queueName', count: { $sum: 1 } } },
+    ]),
+  ]);
+
+  const onlineSet = new Set(onlineUsers.map((u) => String(u._id)));
+  const waitingMap = new Map(waitingAgg.map((row) => [String(row._id), Number(row.count || 0)]));
+  const me = String(currentUserId);
+
+  return queues.map((q) => {
+    const memberIds = (q.agentIds || []).map((id) => String(id));
+    const loggedInCount = memberIds.filter((id) => onlineSet.has(id)).length;
+    return {
+      id: String(q._id),
+      name: q.name,
+      description: q.description || '',
+      strategy: q.strategy || 'Ring All',
+      loggedInCount,
+      waitingCount: waitingMap.get(q.name) || 0,
+      joined: memberIds.includes(me),
+      agentIds: memberIds,
+      createdAt: q.createdAt,
+    };
+  });
+}
+
+app.get('/api/queues', requireAuth, asyncRoute(async (req, res) => {
+  const list = await formatQueueList(req.userId);
+  return res.json(list);
+}));
+
+app.post('/api/queues', requireAuth, asyncRoute(async (req, res) => {
+  const parsed = createQueueSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid queue details' });
+  }
+  const { name, description, strategy } = parsed.data;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const existing = await Queue.findOne({ name: { $regex: `^${escaped}$`, $options: 'i' } }).lean();
+  if (existing) {
+    return res.status(409).json({ error: 'A queue with this name already exists' });
+  }
+  const created = await Queue.create({
+    name,
+    description: description || '',
+    strategy: strategy || 'Ring All',
+    agentIds: [req.userId],
+    createdBy: req.userId,
+  });
+  const list = await formatQueueList(req.userId);
+  const item = list.find((q) => q.id === String(created._id));
+  return res.status(201).json(item || {
+    id: String(created._id),
+    name: created.name,
+    description: created.description,
+    strategy: created.strategy,
+    loggedInCount: 1,
+    waitingCount: 0,
+    joined: true,
+    agentIds: [String(req.userId)],
+    createdAt: created.createdAt,
+  });
+}));
+
+app.post('/api/queues/:queueId/toggle', requireAuth, asyncRoute(async (req, res) => {
+  const { queueId } = req.params;
+  if (!mongoose.isValidObjectId(queueId)) {
+    return res.status(400).json({ error: 'Invalid queue ID' });
+  }
+  const queue = await Queue.findById(queueId);
+  if (!queue) return res.status(404).json({ error: 'Queue not found' });
+
+  const me = String(req.userId);
+  const alreadyJoined = (queue.agentIds || []).some((id) => String(id) === me);
+  if (alreadyJoined) {
+    queue.agentIds = queue.agentIds.filter((id) => String(id) !== me);
+  } else {
+    queue.agentIds.push(req.userId);
+  }
+  await queue.save();
+
+  const list = await formatQueueList(req.userId);
+  const updated = list.find((q) => q.id === String(queue._id));
+  return res.json(updated);
+}));
+
+app.delete('/api/queues/:queueId', requireAuth, asyncRoute(async (req, res) => {
+  const { queueId } = req.params;
+  if (!mongoose.isValidObjectId(queueId)) {
+    return res.status(400).json({ error: 'Invalid queue ID' });
+  }
+  const deleted = await Queue.findByIdAndDelete(queueId);
+  if (!deleted) return res.status(404).json({ error: 'Queue not found' });
+  return res.json({ success: true, id: String(deleted._id) });
 }));
 
 app.get('/api/conversations', requireAuth, asyncRoute(async (req, res) => {

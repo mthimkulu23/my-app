@@ -1,337 +1,438 @@
-import { useEffect, useRef } from 'react';
+import { useState } from 'react';
+import { router, usePathname } from 'expo-router';
 import {
-    TabList,
-    TabListProps,
-    Tabs,
-    TabSlot,
-    TabTrigger,
-    TabTriggerSlotProps,
+  TabList,
+  Tabs,
+  TabSlot,
+  TabTrigger,
 } from 'expo-router/ui';
-import { Animated, Easing, Pressable, PressableProps, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import {
+  Pressable,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { MaxContentWidth, Spacing } from '@/constants/theme';
+import { GloIcon, type GloIconName } from '@/components/glocom-icons';
+import { GloColors } from '@/constants/theme';
+import { useAuth } from '@/lib/auth';
 import { useChatNotifications } from '@/lib/chat-notifications';
 
-// ── Tab icons as emoji/text glyphs ──────────────────────────────────────────
-const TAB_META: Record<string, { icon: string; color: string }> = {
-  Calls:  { icon: '☎', color: '#168FD0' },
-  Chats:  { icon: '💬', color: '#25D366' },
+type RailItem = {
+  key: string;
+  label: string;
+  icon: GloIconName;
+  href?: '/' | '/chats' | '/contacts';
+  query?: string;
+  badge?: number;
+  activeMatch: (pathname: string) => boolean;
 };
-
-// ── Animated entrance for the whole sidebar ──────────────────────────────────
-function useSidebarEntrance() {
-  const translateX = useRef(new Animated.Value(-40)).current;
-  const opacity    = useRef(new Animated.Value(0)).current;
-  useEffect(() => {
-    Animated.parallel([
-      Animated.timing(translateX, { toValue: 0, duration: 460, useNativeDriver: true, easing: Easing.out(Easing.cubic) }),
-      Animated.timing(opacity,    { toValue: 1, duration: 400, useNativeDriver: true, easing: Easing.out(Easing.quad) }),
-    ]).start();
-  }, [opacity, translateX]);
-  return { translateX, opacity };
-}
-
-// ── Mobile bottom bar entrance ───────────────────────────────────────────────
-function useMobileEntrance() {
-  const translateY = useRef(new Animated.Value(60)).current;
-  const opacity    = useRef(new Animated.Value(0)).current;
-  useEffect(() => {
-    Animated.parallel([
-      Animated.spring(translateY, { toValue: 0, useNativeDriver: true, damping: 18, stiffness: 160, delay: 100 }),
-      Animated.timing(opacity,    { toValue: 1, duration: 350, useNativeDriver: true, delay: 100 }),
-    ]).start();
-  }, [opacity, translateY]);
-  return { translateY, opacity };
-}
 
 export default function AppTabs() {
   const { width } = useWindowDimensions();
-  const insets    = useSafeAreaInsets();
-  const desktop   = width >= 760;
+  const insets = useSafeAreaInsets();
+  const desktop = width >= 760;
+  const pathname = usePathname();
+  const { user, signOut } = useAuth();
   const { unreadCount } = useChatNotifications();
+  const [notice, setNotice] = useState('');
+
+  const railItems: RailItem[] = [
+    {
+      key: 'calls',
+      label: 'Calls',
+      icon: 'phoneHandset',
+      href: '/',
+      activeMatch: (p) => p === '/' || p === '/index',
+    },
+    {
+      key: 'chats',
+      label: 'Chats',
+      icon: 'chat',
+      href: '/chats',
+      badge: unreadCount,
+      activeMatch: (p) => p.startsWith('/chats'),
+    },
+    {
+      key: 'email',
+      label: 'Email',
+      icon: 'email',
+      activeMatch: () => false,
+    },
+    {
+      key: 'dashboard',
+      label: 'Dashboard',
+      icon: 'dashboard',
+      href: '/',
+      query: 'CRM',
+      activeMatch: () => false,
+    },
+    {
+      key: 'conversations',
+      label: 'Conversations',
+      icon: 'conversations',
+      href: '/chats',
+      activeMatch: () => false,
+    },
+    {
+      key: 'contacts',
+      label: 'Contacts',
+      icon: 'contacts',
+      href: '/contacts',
+      activeMatch: (p) => p.startsWith('/contacts'),
+    },
+  ];
+
+  function handleNotice(text: string) {
+    setNotice(text);
+    setTimeout(() => {
+      setNotice((current) => (current === text ? '' : current));
+    }, 2800);
+  }
+
+  function handlePress(item: RailItem) {
+    if (item.key === 'email') {
+      handleNotice('Email integration is coming soon.');
+      return;
+    }
+    if (item.key === 'dashboard') {
+      router.push('/?tab=CRM');
+      return;
+    }
+    if (item.href) {
+      router.push(item.href);
+    }
+  }
+
+  const initials = (user?.displayName || 'A')
+    .split(/\s+/)
+    .map((part) => part[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase();
 
   return (
     <Tabs>
-      <TabSlot style={desktop
-        ? styles.desktopSlot
-        : [styles.mobileSlot, { paddingBottom: 72 + insets.bottom }]}
+      <TabSlot
+        style={
+          desktop
+            ? styles.desktopSlot
+            : [styles.mobileSlot, { paddingBottom: 62 + insets.bottom }]
+        }
       />
-      <TabList asChild>
-        <CustomTabList desktop={desktop} bottomInset={insets.bottom}>
-          <TabTrigger name="index" href="/" asChild>
-            <TabButton label="Calls" />
-          </TabTrigger>
-          <TabTrigger name="chats" href="/chats" asChild>
-            <TabButton label="Chats" badge={unreadCount} />
-          </TabTrigger>
-        </CustomTabList>
+
+      {/* Hidden triggers so expo-router/ui keeps all routes registered */}
+      <TabList style={styles.hiddenTabList}>
+        <TabTrigger name="index" href="/" />
+        <TabTrigger name="chats" href="/chats" />
+        <TabTrigger name="contacts" href="/contacts" />
       </TabList>
+
+      {desktop ? (
+        <View style={styles.sidebarRail}>
+          <View style={styles.railTop}>
+            {railItems.map((item) => {
+              const active = item.activeMatch(pathname);
+              return (
+                <Pressable
+                  key={item.key}
+                  accessibilityRole="button"
+                  accessibilityLabel={item.label}
+                  onPress={() => handlePress(item)}
+                  style={({ hovered }: { hovered?: boolean }) => [
+                    styles.railItem,
+                    active && styles.railItemActive,
+                    hovered && !active && styles.railItemHover,
+                  ]}>
+                  {active && <View style={styles.railActiveStripe} />}
+                  <View style={styles.railIconWrap}>
+                    <GloIcon
+                      name={item.icon}
+                      size={22}
+                      color={active ? '#FFFFFF' : 'rgba(255,255,255,0.9)'}
+                      filled={item.icon === 'phoneHandset' && active}
+                    />
+                    {Boolean(item.badge && item.badge > 0) && (
+                      <View style={styles.railBadge}>
+                        <Text style={styles.railBadgeText}>
+                          {item.badge! > 99 ? '99+' : item.badge}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.railLabel, active && styles.railLabelActive]}>
+                    {item.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          <View style={styles.railBottom}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Settings"
+              onPress={() => handleNotice(`Signed in as ${user?.email || 'agent'}`)}
+              style={({ hovered }: { hovered?: boolean }) => [
+                styles.railUtilityBtn,
+                hovered && styles.railItemHover,
+              ]}>
+              <GloIcon name="settings" size={20} color="#FFFFFF" />
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Sign out"
+              onPress={() => {
+                void signOut();
+              }}
+              style={({ hovered }: { hovered?: boolean }) => [
+                styles.railUtilityBtn,
+                hovered && styles.railItemHover,
+              ]}>
+              <GloIcon name="signOut" size={20} color="#FFFFFF" />
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Open profile and contacts"
+              onPress={() => router.push('/contacts')}
+              style={styles.railAvatarWrap}>
+              <View style={styles.railAvatar}>
+                <Text style={styles.railAvatarText}>{initials}</Text>
+              </View>
+              <View style={styles.railPresenceDot} />
+            </Pressable>
+          </View>
+        </View>
+      ) : (
+        <View style={[styles.mobileBar, { paddingBottom: Math.max(insets.bottom, 6) }]}>
+          {[railItems[0], railItems[1], railItems[5], railItems[3]].map((item) => {
+            const active = item.activeMatch(pathname);
+            return (
+              <Pressable
+                key={item.key}
+                accessibilityRole="button"
+                accessibilityLabel={item.label}
+                onPress={() => handlePress(item)}
+                style={[styles.mobileItem, active && styles.mobileItemActive]}>
+                <View style={styles.railIconWrap}>
+                  <GloIcon name={item.icon} size={20} color="#FFFFFF" />
+                  {Boolean(item.badge && item.badge > 0) && (
+                    <View style={styles.railBadge}>
+                      <Text style={styles.railBadgeText}>
+                        {item.badge! > 99 ? '99+' : item.badge}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+                <Text style={[styles.mobileLabel, active && styles.railLabelActive]}>
+                  {item.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      )}
+
+      {!!notice && (
+        <View style={[styles.noticeToast, desktop ? styles.noticeToastDesktop : styles.noticeToastMobile]}>
+          <Text style={styles.noticeToastText}>{notice}</Text>
+        </View>
+      )}
     </Tabs>
   );
 }
 
-// ── Individual tab button ─────────────────────────────────────────────────────
-export function TabButton({ label, isFocused, badge, ...props }:
-  TabTriggerSlotProps & { label: string; badge?: number }) {
-  const { ref, ...pressableProps } = props;
-  void ref;
+const RAIL_WIDTH = 74;
 
-  const meta       = TAB_META[label] ?? { icon: '•', color: '#168FD0' };
-  const scaleAnim  = useRef(new Animated.Value(1)).current;
-  const bgAnim     = useRef(new Animated.Value(isFocused ? 1 : 0)).current;
-
-  // Animate background when focus changes
-  useEffect(() => {
-    Animated.timing(bgAnim, {
-      toValue: isFocused ? 1 : 0,
-      duration: 220,
-      useNativeDriver: false,
-      easing: Easing.out(Easing.cubic),
-    }).start();
-  }, [isFocused, bgAnim]);
-
-  const bgColor = bgAnim.interpolate({
-    inputRange:  [0, 1],
-    outputRange: ['rgba(255,255,255,0)', 'rgba(255,255,255,0.10)'],
-  });
-  const borderColor = bgAnim.interpolate({
-    inputRange:  [0, 1],
-    outputRange: ['rgba(255,255,255,0)', 'rgba(255,255,255,0.18)'],
-  });
-  const leftBarScale = bgAnim.interpolate({
-    inputRange:  [0, 1],
-    outputRange: [0, 1],
-  });
-
-  function handlePressIn()  { Animated.spring(scaleAnim, { toValue: 0.96, useNativeDriver: true, speed: 50 }).start(); }
-  function handlePressOut() { Animated.spring(scaleAnim, { toValue: 1,    useNativeDriver: true, speed: 50 }).start(); }
-
-  return (
-    <Pressable
-      {...(pressableProps as PressableProps)}
-      onPressIn={handlePressIn}
-      onPressOut={handlePressOut}>
-      <Animated.View style={[styles.tabBtn, { transform: [{ scale: scaleAnim }] }]}>
-        {/* Active left indicator bar */}
-        <Animated.View style={[styles.activeBar, { backgroundColor: meta.color, transform: [{ scaleY: leftBarScale }] }]} />
-
-        <Animated.View style={[styles.tabBtnInner, { backgroundColor: bgColor, borderColor }]}>
-          {/* Icon */}
-          <View style={[styles.iconWrap, isFocused && { backgroundColor: meta.color + '28' }]}>
-            <Text style={[styles.tabIcon, { color: isFocused ? meta.color : 'rgba(255,255,255,0.45)' }]}>
-              {meta.icon}
-            </Text>
-          </View>
-
-          {/* Label */}
-          <Text style={[styles.tabLabel, { color: isFocused ? '#FFFFFF' : 'rgba(255,255,255,0.5)' }]}>
-            {label}
-          </Text>
-
-          {/* Unread badge */}
-          {Boolean(badge && badge > 0) && (
-            <View style={[styles.badge, { backgroundColor: meta.color }]}>
-              <Text style={styles.badgeText}>{badge}</Text>
-            </View>
-          )}
-        </Animated.View>
-      </Animated.View>
-    </Pressable>
-  );
-}
-
-// ── Sidebar / tab list container ──────────────────────────────────────────────
-export function CustomTabList({ desktop, bottomInset, ...props }:
-  TabListProps & { desktop: boolean; bottomInset: number }) {
-
-  if (desktop) {
-    const { translateX, opacity } = useSidebarEntrance(); // eslint-disable-line react-hooks/rules-of-hooks
-    return (
-      <Animated.View
-        {...(props as object)}
-        style={[styles.sidebarWrap, { opacity, transform: [{ translateX }] }]}>
-        {/* Gradient header */}
-        <View style={styles.sidebarHeader}>
-          <View style={styles.logoMark}>
-            <Text style={styles.logoMarkText}>R</Text>
-          </View>
-          <View>
-            <Text style={styles.brandName}>RELAY</Text>
-            <Text style={styles.brandTagline}>Agent Workspace</Text>
-          </View>
-        </View>
-
-        {/* Divider */}
-        <View style={styles.divider} />
-
-        {/* Nav items */}
-        <View style={styles.navItems}>
-          {props.children}
-        </View>
-
-        {/* Bottom status pill */}
-        <View style={styles.sidebarFooter}>
-          <View style={styles.onlineDot} />
-          <Text style={styles.footerText}>Connected</Text>
-        </View>
-      </Animated.View>
-    );
-  }
-
-  // ── Mobile bottom bar ───────────────────────────────────────────────────────
-  const { translateY, opacity } = useMobileEntrance(); // eslint-disable-line react-hooks/rules-of-hooks
-  return (
-    <Animated.View
-      style={[styles.mobileWrap, { bottom: bottomInset + Spacing.two, opacity, transform: [{ translateY }] }]}>
-      <View {...(props as object)} style={styles.mobilePill}>
-        <Text style={styles.mobileBrand}>Relay</Text>
-        <View style={styles.mobileNav}>
-          {props.children}
-        </View>
-      </View>
-    </Animated.View>
-  );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 const styles = StyleSheet.create({
-  // Slots
-  mobileSlot:  { flex: 1 },
-  desktopSlot: { height: '100%', marginLeft: 240 },
-
-  // ── Desktop sidebar ────────────────────────────────────────────────────────
-  sidebarWrap: {
-    position:        'absolute',
-    top:             0,
-    left:            0,
-    bottom:          0,
-    width:           240,
-    backgroundColor: '#0E1628',
-    paddingVertical: 24,
-    paddingHorizontal: 16,
-    zIndex:          10,
-    // Web shadow
-    shadowColor:     '#000',
-    shadowOffset:    { width: 4, height: 0 },
-    shadowOpacity:   0.35,
-    shadowRadius:    20,
-    elevation:       12,
-    gap:             4,
+  hiddenTabList: {
+    display: 'none',
   },
-  sidebarHeader: {
-    flexDirection:  'row',
-    alignItems:     'center',
-    gap:            12,
-    paddingBottom:  12,
+  mobileSlot: {
+    flex: 1,
+    backgroundColor: GloColors.white,
   },
-  logoMark: {
-    width:           38,
-    height:          38,
-    borderRadius:    12,
-    backgroundColor: '#168FD0',
-    alignItems:      'center',
-    justifyContent:  'center',
+  desktopSlot: {
+    height: '100%',
+    marginLeft: RAIL_WIDTH,
+    backgroundColor: GloColors.white,
   },
-  logoMarkText: { color: '#fff', fontSize: 20, fontWeight: '800' },
-  brandName:    { color: '#FFFFFF', fontSize: 15, fontWeight: '800', letterSpacing: 1.5 },
-  brandTagline: { color: 'rgba(255,255,255,0.4)', fontSize: 10, marginTop: 1 },
-
-  divider: {
-    height:          1,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-    marginVertical:  12,
-    marginHorizontal: -4,
+  sidebarRail: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    bottom: 0,
+    width: RAIL_WIDTH,
+    backgroundColor: GloColors.blue,
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingTop: 12,
+    paddingBottom: 14,
+    zIndex: 20,
   },
-
-  navItems: { gap: 4, flex: 1 },
-
-  // Tab button
-  tabBtn:      { position: 'relative' },
-  activeBar: {
-    position:     'absolute',
-    left:         -16,
-    top:          8,
-    bottom:       8,
-    width:        3,
-    borderRadius: 2,
+  railTop: {
+    width: '100%',
+    gap: 2,
   },
-  tabBtnInner: {
-    flexDirection:   'row',
-    alignItems:      'center',
-    gap:             10,
-    paddingVertical:  10,
-    paddingHorizontal: 12,
-    borderRadius:    10,
-    borderWidth:     1,
+  railItem: {
+    width: '100%',
+    paddingVertical: 11,
+    paddingHorizontal: 4,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    position: 'relative',
   },
-  iconWrap: {
-    width:          32,
-    height:         32,
-    borderRadius:   8,
-    alignItems:     'center',
+  railItemActive: {
+    backgroundColor: 'rgba(255,255,255,0.16)',
+  },
+  railItemHover: {
+    backgroundColor: 'rgba(255,255,255,0.1)',
+  },
+  railActiveStripe: {
+    position: 'absolute',
+    left: 0,
+    top: 8,
+    bottom: 8,
+    width: 3,
+    backgroundColor: '#FFFFFF',
+    borderTopRightRadius: 2,
+    borderBottomRightRadius: 2,
+  },
+  railIconWrap: {
+    position: 'relative',
+    alignItems: 'center',
     justifyContent: 'center',
   },
-  tabIcon:  { fontSize: 16 },
-  tabLabel: { flex: 1, fontSize: 13, fontWeight: '600' },
-
-  badge: {
-    minWidth:        20,
-    height:          20,
-    borderRadius:    10,
-    paddingHorizontal: 5,
-    alignItems:      'center',
-    justifyContent:  'center',
+  railLabel: {
+    color: 'rgba(255,255,255,0.92)',
+    fontSize: 9.5,
+    fontWeight: '600',
+    textAlign: 'center',
   },
-  badgeText: { color: '#fff', fontSize: 10, fontWeight: '800' },
-
-  sidebarFooter: {
-    flexDirection:   'row',
-    alignItems:      'center',
-    gap:             7,
-    paddingTop:      14,
-    borderTopWidth:  1,
-    borderTopColor:  'rgba(255,255,255,0.07)',
-    paddingHorizontal: 4,
+  railLabelActive: {
+    color: '#FFFFFF',
+    fontWeight: '700',
   },
-  onlineDot: {
-    width:           7,
-    height:          7,
-    borderRadius:    4,
-    backgroundColor: '#25D366',
-  },
-  footerText: { color: 'rgba(255,255,255,0.4)', fontSize: 11 },
-
-  // ── Mobile bottom pill ─────────────────────────────────────────────────────
-  mobileWrap: {
+  railBadge: {
     position: 'absolute',
-    left:     0,
-    right:    0,
-    zIndex:   10,
-    padding:  Spacing.two,
+    top: -5,
+    right: -10,
+    minWidth: 16,
+    height: 16,
+    borderRadius: 8,
+    paddingHorizontal: 4,
+    backgroundColor: '#E53935',
+    borderWidth: 1.5,
+    borderColor: GloColors.blue,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  railBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 9,
+    fontWeight: '800',
+  },
+  railBottom: {
+    width: '100%',
+    alignItems: 'center',
+    gap: 6,
+  },
+  railUtilityBtn: {
+    width: 44,
+    height: 36,
+    borderRadius: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  railAvatarWrap: {
+    marginTop: 4,
+    position: 'relative',
+  },
+  railAvatar: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: '#E1EEF7',
+    borderWidth: 2,
+    borderColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  railAvatarText: {
+    color: GloColors.blueDark,
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  railPresenceDot: {
+    position: 'absolute',
+    right: -1,
+    bottom: -1,
+    width: 11,
+    height: 11,
+    borderRadius: 6,
+    backgroundColor: GloColors.online,
+    borderWidth: 2,
+    borderColor: GloColors.blue,
+  },
+  mobileBar: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: GloColors.blue,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    paddingTop: 7,
+    borderTopWidth: 1,
+    borderTopColor: GloColors.blueDark,
+    zIndex: 20,
+  },
+  mobileItem: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 4,
+    gap: 3,
+    borderRadius: 6,
+    marginHorizontal: 2,
+  },
+  mobileItemActive: {
+    backgroundColor: 'rgba(255,255,255,0.16)',
+  },
+  mobileLabel: {
+    color: 'rgba(255,255,255,0.9)',
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  noticeToast: {
+    position: 'absolute',
+    bottom: 18,
+    backgroundColor: '#2B343B',
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 6,
+    zIndex: 50,
+  },
+  noticeToastDesktop: {
+    left: RAIL_WIDTH + 16,
+  },
+  noticeToastMobile: {
+    left: 16,
+    right: 16,
+    bottom: 74,
     alignItems: 'center',
   },
-  mobilePill: {
-    flexDirection:   'row',
-    alignItems:      'center',
-    backgroundColor: '#0E1628',
-    borderRadius:    40,
-    paddingVertical:  10,
-    paddingHorizontal: 20,
-    gap:             16,
-    maxWidth:        MaxContentWidth,
-    shadowColor:     '#000',
-    shadowOffset:    { width: 0, height: 6 },
-    shadowOpacity:   0.3,
-    shadowRadius:    16,
-    elevation:       10,
+  noticeToastText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '500',
   },
-  mobileBrand: {
-    color:      '#FFFFFF',
-    fontSize:   13,
-    fontWeight: '800',
-    marginRight: 'auto',
-    letterSpacing: 1,
-  },
-  mobileNav: { flexDirection: 'row', gap: 6 },
 });

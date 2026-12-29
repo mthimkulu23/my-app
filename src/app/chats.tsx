@@ -31,10 +31,11 @@ import {
 import { useAuth } from '@/lib/auth';
 import { useChatNotifications } from '@/lib/chat-notifications';
 
-const blue = '#168FD0';
-const dark = '#34424B';
-const muted = '#7E8A92';
-const border = '#DDE3E7';
+import { GloColors } from '@/constants/theme';
+const blue = GloColors.blue;
+const dark = GloColors.text;
+const muted = GloColors.textSecondary;
+const border = GloColors.border;
 
 const EMOJIS = [
   '😀', '😃', '😄', '😁', '😆', '😅', '😂', '🤣', '😊', '😇',
@@ -653,22 +654,21 @@ export default function ChatsScreen() {
         {!wide && (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Back to Calls"
+            accessibilityLabel="Back to Agent Panel"
             onPress={() => router.push('/')}
             style={styles.headerBackButton}>
             <Text style={styles.headerBackText}>← Calls</Text>
           </Pressable>
         )}
-        <View style={styles.brandIcon}>
-          <Text style={styles.brandIconText}>A</Text>
-        </View>
-        <Text style={styles.headerTitle}>Chats</Text>
+        <Text style={styles.headerTitle}>Chats &amp; Conversations</Text>
         <Text numberOfLines={1} style={styles.userName}>
           {user?.displayName}
         </Text>
-        <Pressable accessibilityRole="button" onPress={() => { void signOut(); }} style={styles.signOutButton}>
-          <Text style={styles.signOutText}>Sign out</Text>
-        </Pressable>
+        {!wide && (
+          <Pressable accessibilityRole="button" onPress={() => { void signOut(); }} style={styles.signOutButton}>
+            <Text style={styles.signOutText}>Sign out</Text>
+          </Pressable>
+        )}
       </View>
 
       <View style={[styles.body, wide && styles.bodyWide, !wide && { paddingBottom: 72 + insets.bottom }]}>
@@ -1128,15 +1128,15 @@ export default function ChatsScreen() {
 }
 
 const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: '#F6F7F8' },
+  safeArea: { flex: 1, backgroundColor: '#FFFFFF' },
   header: {
-    height: 56,
+    height: 48,
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 18,
-    backgroundColor: '#FFFFFF',
+    paddingHorizontal: 16,
+    backgroundColor: GloColors.blueSoft,
     borderBottomWidth: 1,
-    borderBottomColor: border,
+    borderBottomColor: '#C5DCF2',
     gap: 10,
   },
   brandIcon: {
@@ -1167,22 +1167,23 @@ const styles = StyleSheet.create({
   sidebar: { flex: 1, backgroundColor: '#FFFFFF' },
   sidebarWide: { flex: 0, width: 310, borderRightWidth: 1, borderRightColor: border },
   sidebarContent: { padding: 14, gap: 5 },
-  sectionHeading: { minHeight: 32, flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 2 },
-  sectionTitle: { color: dark, fontSize: 13, fontWeight: '700' },
-  sectionCount: { color: muted, fontSize: 12 },
-  conversationHeading: { marginTop: 18, borderTopWidth: 1, borderTopColor: border, paddingTop: 8 },
-  hint: { color: muted, fontSize: 12, paddingVertical: 8 },
+  sectionHeading: { minHeight: 32, flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 2, backgroundColor: GloColors.blueSoft, paddingHorizontal: 10, borderRadius: 4 },
+  sectionTitle: { color: dark, fontSize: 12.5, fontWeight: '600' },
+  sectionCount: { color: GloColors.blueDark, fontSize: 11.5, fontWeight: '600', marginLeft: 'auto' },
+  conversationHeading: { marginTop: 14, paddingTop: 0 },
+  hint: { color: muted, fontSize: 12, paddingVertical: 8, paddingHorizontal: 6 },
   agentRow: {
-    minHeight: 42,
+    minHeight: 40,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    paddingHorizontal: 8,
-    borderRadius: 5,
-    backgroundColor: '#F8FAFB',
+    paddingHorizontal: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#EEF2F5',
+    backgroundColor: '#FFFFFF',
   },
-  onlineDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#2D9D65' },
-  offlineDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#A8B0B5' },
+  onlineDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: GloColors.online },
+  offlineDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: GloColors.offline },
   rowName: { flex: 1, color: dark, fontSize: 13 },
   agentOnlineText: { color: '#247A4C', fontSize: 10, fontWeight: '600' },
   agentOfflineText: { color: muted, fontSize: 10 },

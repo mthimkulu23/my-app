@@ -1,3 +1,5 @@
+import { Platform } from 'react-native';
+
 export type AppUser = {
   id: string;
   displayName: string;
@@ -21,6 +23,20 @@ export type AgentShiftEntry = {
   logoutAt: string | null;
   durationMinutes: number;
   status: 'active' | 'completed';
+};
+
+export type QueueStrategy = 'Ring All' | 'Round Robin' | 'Least Recent' | 'Callback';
+
+export type QueueEntry = {
+  id: string;
+  name: string;
+  description: string;
+  strategy: QueueStrategy;
+  loggedInCount: number;
+  waitingCount: number;
+  joined: boolean;
+  agentIds: string[];
+  createdAt: string;
 };
 
 export type ConversationParticipant = {
@@ -97,9 +113,19 @@ export type AnalyticsReport = {
   };
 };
 
-const apiUrl = process.env.EXPO_PUBLIC_API_URL?.trim().replace(/\/+$/, '');
+export function getBaseApiUrl(): string {
+  if (Platform.OS === 'web' && typeof window !== 'undefined') {
+    const host = window.location.hostname;
+    if (host === 'localhost' || host === '127.0.0.1') {
+      const port = process.env.EXPO_PUBLIC_API_URL?.match(/:(\d+)/)?.[1] || '4000';
+      return `http://${host}:${port}`;
+    }
+  }
+  return process.env.EXPO_PUBLIC_API_URL?.trim().replace(/\/+$/, '') || '';
+}
 
 export async function apiRequest<T>(path: string, options: RequestInit = {}, token?: string): Promise<T> {
+  const apiUrl = getBaseApiUrl();
   if (!apiUrl) throw new Error('Set EXPO_PUBLIC_API_URL in the app .env file to connect to the API.');
 
   let response: Response;
@@ -113,7 +139,8 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}, tok
         ...options.headers,
       },
     });
-  } catch {
+  } catch (err) {
+    console.error(`[API Error] Could not connect to ${apiUrl}${path}:`, err);
     throw new Error('Could not reach the API. Check the server and EXPO_PUBLIC_API_URL.');
   }
 
@@ -125,7 +152,7 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}, tok
 export function getAssetUrl(path: string): string {
   if (!path) return '';
   if (path.startsWith('http://') || path.startsWith('https://')) return path;
-  const base = process.env.EXPO_PUBLIC_API_URL?.trim().replace(/\/+$/, '') || '';
+  const base = getBaseApiUrl();
   return `${base}${path.startsWith('/') ? '' : '/'}${path}`;
 }
 
@@ -157,6 +184,28 @@ export async function deleteChatMessage(conversationId: string, messageId: strin
 
 export async function deleteConversationThread(conversationId: string, token: string): Promise<{ success: boolean; id: string }> {
   return apiRequest<{ success: boolean; id: string }>(`/api/conversations/${conversationId}`, {
+    method: 'DELETE',
+  }, token);
+}
+
+export async function createQueue(
+  input: { name: string; description?: string; strategy?: QueueStrategy },
+  token: string
+): Promise<QueueEntry> {
+  return apiRequest<QueueEntry>('/api/queues', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  }, token);
+}
+
+export async function toggleQueueMembership(queueId: string, token: string): Promise<QueueEntry> {
+  return apiRequest<QueueEntry>(`/api/queues/${queueId}/toggle`, {
+    method: 'POST',
+  }, token);
+}
+
+export async function deleteQueue(queueId: string, token: string): Promise<{ success: boolean; id: string }> {
+  return apiRequest<{ success: boolean; id: string }>(`/api/queues/${queueId}`, {
     method: 'DELETE',
   }, token);
 }

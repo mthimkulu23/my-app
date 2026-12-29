@@ -1,18 +1,36 @@
-import { useEffect, useRef, useState } from 'react';
-import { Animated, Easing, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, Vibration, useWindowDimensions, View } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { router, useLocalSearchParams } from 'expo-router';
+import {
+  Animated,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  useWindowDimensions,
+  Vibration,
+  View,
+} from 'react-native';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { GloIcon } from '@/components/glocom-icons';
+import { GloColors } from '@/constants/theme';
 import { useOnlineAgents } from '@/hooks/use-online-agents';
-import { apiRequest, type AgentShiftEntry, type AnalyticsReport, type CallLogEntry } from '@/lib/api';
+import { useQueues } from '@/hooks/use-queues';
+import {
+  apiRequest,
+  type AgentShiftEntry,
+  type AnalyticsReport,
+  type CallLogEntry,
+  type ConversationSummary,
+  type QueueStrategy,
+} from '@/lib/api';
 import { useAuth } from '@/lib/auth';
+import { useChatNotifications } from '@/lib/chat-notifications';
 import { connectVoice } from '@/lib/voice';
 import type { AudioRouteType, VoiceAudioDevice, VoiceSession, VoiceStatus } from '@/lib/voice.types';
 
-const blue = '#168FD0';
-const dark = '#34424B';
-const muted = '#7E8A92';
-const border = '#DDE3E7';
 const digits = [
   ['1', ''], ['2', 'ABC'], ['3', 'DEF'],
   ['4', 'GHI'], ['5', 'JKL'], ['6', 'MNO'],
@@ -20,7 +38,11 @@ const digits = [
   ['*', ''], ['0', '+'], ['#', ''],
 ];
 
+const QUEUE_STRATEGIES: QueueStrategy[] = ['Ring All', 'Round Robin', 'Least Recent', 'Callback'];
+
 type WorkspaceTab = 'CRM' | 'Queues' | 'Agents';
+type PhonePaneTab = 'Calls' | 'Phone';
+
 type PhoneCall = {
   id: string;
   destination: string;
@@ -107,21 +129,40 @@ function playDemoRingback() {
 }
 
 export default function HomeScreen() {
-  const { user, token, signOut } = useAuth();
+  const { user, token } = useAuth();
   const { agents, loading: agentsLoading } = useOnlineAgents();
+  const {
+    queues,
+    loading: queuesLoading,
+    error: queuesError,
+    createQueue,
+    toggleQueue: toggleQueueApi,
+    removeQueue,
+  } = useQueues();
+  const { setSelectedConversationId, refreshConversations } = useChatNotifications();
+  const params = useLocalSearchParams<{ tab?: string; dial?: string }>();
   const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
-  const compact = width < 760;
+  const desktop = width >= 900;
+
   const [number, setNumber] = useState('');
-  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('CRM');
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('Agents');
+  const [phoneTab, setPhoneTab] = useState<PhonePaneTab>('Calls');
+  const [tableSearch, setTableSearch] = useState('');
+  const [agentSortAsc, setAgentSortAsc] = useState(true);
   const [queueMenuOpen, setQueueMenuOpen] = useState(false);
+  const [newQueueName, setNewQueueName] = useState('');
+  const [newQueueStrategy, setNewQueueStrategy] = useState<QueueStrategy>('Ring All');
+  const [addingQueue, setAddingQueue] = useState(false);
+  const [queueActionError, setQueueActionError] = useState('');
+
   const [calls, setCalls] = useState<PhoneCall[]>([]);
   const [callHistory, setCallHistory] = useState<CallLogEntry[]>([]);
-  const [showCallHistory, setShowCallHistory] = useState(false);
   const [callHistoryLoading, setCallHistoryLoading] = useState(false);
   const [callHistoryError, setCallHistoryError] = useState('');
   const [shifts, setShifts] = useState<AgentShiftEntry[]>([]);
   const [shiftsLoading, setShiftsLoading] = useState(false);
+
   const [activeCallId, setActiveCallId] = useState<string | null>(null);
   const [addingCall, setAddingCall] = useState(false);
   const [dialing, setDialing] = useState(false);
@@ -131,39 +172,43 @@ export default function HomeScreen() {
   const [transferring, setTransferring] = useState(false);
   const [doNotDisturb, setDoNotDisturb] = useState(false);
   const [demoMode, setDemoMode] = useState(true);
+
   const [analytics, setAnalytics] = useState<AnalyticsReport | null>(null);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [analyticsError, setAnalyticsError] = useState('');
+
   const demoRingTimers = useRef(new Map<string, ReturnType<typeof setInterval>>());
+  const pulseAnim = useRef(new Animated.Value(1)).current;
+
   const activeCall = calls.find((call) => call.id === activeCallId && call.status !== 'ended') ?? null;
   const liveCalls = calls.filter((call) => call.status !== 'ended');
   const callControlsReady = Boolean(activeCall?.demo || (activeCall?.session && activeCall.status === 'connected'));
-  const scrollY = useRef(new Animated.Value(0)).current;
-  const pulseAnim = useRef(new Animated.Value(1)).current;
-  const fadeAnim = useRef(new Animated.Value(0)).current;
 
+  // Sync URL query params from sidebar / contacts toolbar
   useEffect(() => {
-    Animated.timing(fadeAnim, {
-      toValue: 1,
-      duration: 350,
-      useNativeDriver: true,
-      easing: Easing.out(Easing.quad),
-    }).start();
-  }, [fadeAnim]);
+    if (params.tab === 'CRM' || params.tab === 'Queues' || params.tab === 'Agents') {
+      setWorkspaceTab(params.tab);
+    } else if (params.tab === 'Phone') {
+      setPhoneTab('Phone');
+    }
+    if (typeof params.dial === 'string' && params.dial.trim()) {
+      setNumber(params.dial.trim());
+      setPhoneTab('Phone');
+    }
+  }, [params.tab, params.dial]);
 
   useEffect(() => {
     if (activeCall && (activeCall.status === 'ringing' || activeCall.status === 'connected')) {
       const pulse = Animated.loop(
         Animated.sequence([
-          Animated.timing(pulseAnim, { toValue: 1.25, duration: 600, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
-          Animated.timing(pulseAnim, { toValue: 1, duration: 600, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+          Animated.timing(pulseAnim, { toValue: 1.25, duration: 600, useNativeDriver: true }),
+          Animated.timing(pulseAnim, { toValue: 1, duration: 600, useNativeDriver: true }),
         ])
       );
       pulse.start();
       return () => pulse.stop();
-    } else {
-      pulseAnim.setValue(1);
     }
+    pulseAnim.setValue(1);
   }, [activeCall?.status, pulseAnim]);
 
   useEffect(() => () => {
@@ -230,190 +275,130 @@ export default function HomeScreen() {
     return () => { active = false; clearInterval(interval); };
   }, [workspaceTab, token]);
 
-  function updateCall(callId: string, patch: Partial<PhoneCall>) {
-    setCalls((current) => current.map((call) => call.id === callId ? { ...call, ...patch } : call));
+  const onlineAgentsCount = useMemo(() => agents.filter((a) => a.online).length, [agents]);
+
+  const filteredAgents = useMemo(() => {
+    const q = tableSearch.trim().toLowerCase();
+    const rows = agents.map((agent, idx) => ({
+      ...agent,
+      agentCode: String(1001 + idx),
+      statusText: agent.online ? 'Logged In (Idle)' : 'Offline',
+      agentType: 'Callback',
+    }));
+    const filtered = !q
+      ? rows
+      : rows.filter(
+          (r) =>
+            r.displayName.toLowerCase().includes(q) ||
+            r.agentCode.includes(q) ||
+            r.statusText.toLowerCase().includes(q)
+        );
+    return filtered.sort((a, b) => {
+      if (a.online !== b.online) return Number(b.online) - Number(a.online);
+      return agentSortAsc
+        ? a.displayName.localeCompare(b.displayName)
+        : b.displayName.localeCompare(a.displayName);
+    });
+  }, [agents, tableSearch, agentSortAsc]);
+
+  const filteredQueues = useMemo(() => {
+    const q = tableSearch.trim().toLowerCase();
+    return queues.filter(
+      (queue) => !q || queue.name.toLowerCase().includes(q) || queue.strategy.toLowerCase().includes(q)
+    );
+  }, [queues, tableSearch]);
+
+  const joinedQueues = useMemo(() => queues.filter((q) => q.joined), [queues]);
+  const activeQueueNames = joinedQueues.map((q) => q.name).join(', ');
+
+  async function toggleQueue(queueId: string) {
+    setQueueActionError('');
+    try {
+      await toggleQueueApi(queueId);
+    } catch (err) {
+      setQueueActionError(err instanceof Error ? err.message : 'Unable to update queue status.');
+    }
   }
 
-  async function updateDemoCallLog(logId: string, status: 'in-progress' | 'completed' | 'canceled', durationSeconds?: number) {
+  async function handleCreateQueue() {
+    const name = newQueueName.trim();
+    if (!name || addingQueue) return;
+    setAddingQueue(true);
+    setQueueActionError('');
+    try {
+      await createQueue({ name, strategy: newQueueStrategy });
+      setNewQueueName('');
+    } catch (err) {
+      setQueueActionError(err instanceof Error ? err.message : 'Unable to create queue.');
+    } finally {
+      setAddingQueue(false);
+    }
+  }
+
+  async function handleDeleteQueue(queueId: string, queueName: string) {
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (!window.confirm(`Delete queue "${queueName}"?`)) return;
+    }
+    setQueueActionError('');
+    try {
+      await removeQueue(queueId);
+    } catch (err) {
+      setQueueActionError(err instanceof Error ? err.message : 'Unable to delete queue.');
+    }
+  }
+
+  async function chatWithAgent(agentId: string) {
     if (!token) return;
     try {
-      await apiRequest(`/api/calls/demo/${logId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status, ...(durationSeconds === undefined ? {} : { durationSeconds }) }),
-      }, token);
+      const conversation = await apiRequest<ConversationSummary>(
+        '/api/conversations',
+        { method: 'POST', body: JSON.stringify({ userId: agentId }) },
+        token
+      );
+      setSelectedConversationId(conversation.id);
+      void refreshConversations();
+      router.push('/chats');
+    } catch {
+      router.push('/chats');
+    }
+  }
+
+  function updateCall(callId: string, patch: Partial<PhoneCall>) {
+    setCalls((current) => current.map((call) => (call.id === callId ? { ...call, ...patch } : call)));
+  }
+
+  async function updateDemoCallLog(
+    logId: string,
+    status: 'in-progress' | 'completed' | 'canceled',
+    durationSeconds?: number
+  ) {
+    if (!token) return;
+    try {
+      await apiRequest(
+        `/api/calls/demo/${logId}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ status, ...(durationSeconds === undefined ? {} : { durationSeconds }) }),
+        },
+        token
+      );
       const timestamp = new Date().toISOString();
-      setCallHistory((current) => current.map((entry) => entry.id === logId ? {
-        ...entry,
-        status,
-        answeredAt: status === 'in-progress' ? timestamp : entry.answeredAt,
-        endedAt: status === 'completed' || status === 'canceled' ? timestamp : entry.endedAt,
-        durationSeconds: durationSeconds ?? entry.durationSeconds,
-      } : entry));
+      setCallHistory((current) =>
+        current.map((entry) =>
+          entry.id === logId
+            ? {
+                ...entry,
+                status,
+                answeredAt: status === 'in-progress' ? timestamp : entry.answeredAt,
+                endedAt: status === 'completed' || status === 'canceled' ? timestamp : entry.endedAt,
+                durationSeconds: durationSeconds ?? entry.durationSeconds,
+              }
+            : entry
+        )
+      );
     } catch (error) {
       setCallHistoryError(error instanceof Error ? error.message : 'Unable to update demo call history.');
     }
-  }
-
-  function workspaceContent() {
-    if (workspaceTab === 'Queues') {
-      return (
-        <View style={styles.infoContent}>
-          <Text style={styles.infoTitle}>Voice queues</Text>
-          <Text style={styles.infoLine}>OtherInquiries_Queue</Text>
-          <Text style={styles.infoMeta}>1 queue available</Text>
-        </View>
-      );
-    }
-    if (workspaceTab === 'Agents') {
-      const onlineAgents = agents.filter((a) => a.online);
-      const offlineAgents = agents.filter((a) => !a.online);
-      return (
-        <ScrollView style={styles.agentsScroll} contentContainerStyle={styles.agentsScrollContent}>
-          <Text style={styles.infoTitle}>Agents online ({onlineAgents.length})</Text>
-          {agentsLoading && agents.length === 0 ? <Text style={styles.infoMeta}>Checking availability…</Text> : null}
-          {!agentsLoading && onlineAgents.length === 0 ? <Text style={styles.infoMeta}>No agents are online</Text> : null}
-          {onlineAgents.map((agent) => (
-            <View key={agent.id} style={{ flexDirection: 'row', alignItems: 'center', gap: 7, marginVertical: 4 }}>
-              <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: '#2D9D65' }} />
-              <Text style={styles.infoLine}>{agent.displayName}</Text>
-            </View>
-          ))}
-
-          {offlineAgents.length > 0 && (
-            <>
-              <Text style={[styles.infoTitle, { marginTop: 14, fontSize: 12, color: '#7E8A92' }]}>
-                Offline ({offlineAgents.length})
-              </Text>
-              {offlineAgents.map((agent) => (
-                <View key={agent.id} style={{ flexDirection: 'row', alignItems: 'center', gap: 7, marginVertical: 3 }}>
-                  <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: '#A8B0B5' }} />
-                  <Text style={[styles.infoLine, { color: '#7E8A92' }]}>{agent.displayName}</Text>
-                </View>
-              ))}
-            </>
-          )}
-
-          <Text style={[styles.infoTitle, { marginTop: 18, borderTopWidth: 1, borderTopColor: '#DDE3E7', paddingTop: 12 }]}>
-            Attendance & Shifts
-          </Text>
-          {shiftsLoading && shifts.length === 0 ? <Text style={styles.infoMeta}>Loading shift logs…</Text> : null}
-          {!shiftsLoading && shifts.length === 0 ? <Text style={styles.infoMeta}>No shift records yet.</Text> : null}
-          {shifts.slice(0, 15).map((shift) => (
-            <View key={shift.id} style={{ marginVertical: 5, padding: 9, backgroundColor: 'rgba(22,143,208,0.06)', borderRadius: 8, borderWidth: 1, borderColor: '#DDE3E7' }}>
-              <Text style={{ fontWeight: '700', fontSize: 13, color: '#34424B' }}>{shift.agentName}</Text>
-              <Text style={{ fontSize: 11, color: '#7E8A92', marginTop: 2 }}>
-                Login: {new Date(shift.loginAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', month: 'short', day: 'numeric' })}
-              </Text>
-              <Text style={{ fontSize: 11, fontWeight: '600', color: shift.status === 'active' ? '#2D9D65' : '#7E8A92', marginTop: 1 }}>
-                {shift.status === 'active'
-                  ? '● Active now'
-                  : `Logout: ${shift.logoutAt ? new Date(shift.logoutAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Offline'} (${shift.durationMinutes} min)`}
-              </Text>
-            </View>
-          ))}
-        </ScrollView>
-      );
-    }
-    return (
-      <ScrollView style={styles.crmScroll} contentContainerStyle={styles.crmContent}>
-        {/* Header */}
-        <View style={styles.crmHeaderRow}>
-          <Text style={styles.crmTitle}>📊 Analytics Dashboard</Text>
-          {analyticsLoading && <Text style={styles.crmRefreshing}>Refreshing…</Text>}
-        </View>
-        {!!analyticsError && <Text style={styles.crmError}>{analyticsError}</Text>}
-
-        {/* ── Calls Section ── */}
-        <Text style={styles.crmSectionLabel}>📞 Calls</Text>
-        <View style={styles.crmStatRow}>
-          <View style={styles.crmStatCard}>
-            <Text style={styles.crmStatValue}>{analytics?.calls.today ?? '—'}</Text>
-            <Text style={styles.crmStatLabel}>Today</Text>
-          </View>
-          <View style={styles.crmStatCard}>
-            <Text style={styles.crmStatValue}>{analytics?.calls.thisWeek ?? '—'}</Text>
-            <Text style={styles.crmStatLabel}>This Week</Text>
-          </View>
-          <View style={styles.crmStatCard}>
-            <Text style={styles.crmStatValue}>{analytics?.calls.last30Days ?? '—'}</Text>
-            <Text style={styles.crmStatLabel}>Last 30 Days</Text>
-          </View>
-        </View>
-        <View style={styles.crmStatRow}>
-          <View style={[styles.crmStatCard, { flex: 1 }]}>
-            <Text style={styles.crmStatValue}>
-              {analytics ? `${Math.floor(analytics.calls.avgDurationSeconds / 60)}m ${analytics.calls.avgDurationSeconds % 60}s` : '—'}
-            </Text>
-            <Text style={styles.crmStatLabel}>Avg Call Duration</Text>
-          </View>
-          <View style={[styles.crmStatCard, { flex: 1 }]}>
-            <Text style={styles.crmStatValue}>{analytics?.calls.busiestHour ?? '—'}</Text>
-            <Text style={styles.crmStatLabel}>Busiest Hour (Today)</Text>
-          </View>
-        </View>
-
-        {/* ── Calls by Day bar chart ── */}
-        <Text style={styles.crmSectionLabel}>📅 Calls — Last 7 Days</Text>
-        <View style={styles.crmBarChart}>
-          {(analytics?.calls.byDay ?? Array.from({ length: 7 }, (_, i) => ({ label: ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][i], count: 0 }))).map((day) => {
-            const maxCount = Math.max(...(analytics?.calls.byDay.map((d) => d.count) ?? [1]), 1);
-            const pct = maxCount > 0 ? (day.count / maxCount) : 0;
-            return (
-              <View key={day.label} style={styles.crmBarCol}>
-                <Text style={styles.crmBarCount}>{day.count || ''}</Text>
-                <View style={styles.crmBarTrack}>
-                  <View style={[styles.crmBarFill, { height: `${Math.max(pct * 100, day.count > 0 ? 6 : 0)}%` as `${number}%` }]} />
-                </View>
-                <Text style={styles.crmBarLabel}>{day.label}</Text>
-              </View>
-            );
-          })}
-        </View>
-
-        {/* ── WhatsApp Inquiries ── */}
-        <Text style={styles.crmSectionLabel}>💬 WhatsApp Inquiries</Text>
-        <View style={styles.crmStatRow}>
-          <View style={styles.crmStatCard}>
-            <Text style={[styles.crmStatValue, { color: '#2D9D65' }]}>{analytics?.inquiries.whatsappToday ?? '—'}</Text>
-            <Text style={styles.crmStatLabel}>Today</Text>
-          </View>
-          <View style={styles.crmStatCard}>
-            <Text style={[styles.crmStatValue, { color: '#2D9D65' }]}>{analytics?.inquiries.whatsappThisWeek ?? '—'}</Text>
-            <Text style={styles.crmStatLabel}>This Week</Text>
-          </View>
-          <View style={styles.crmStatCard}>
-            <Text style={[styles.crmStatValue, { color: '#2D9D65' }]}>{analytics?.inquiries.whatsappLast30 ?? '—'}</Text>
-            <Text style={styles.crmStatLabel}>Last 30 Days</Text>
-          </View>
-        </View>
-        <View style={styles.crmStatRow}>
-          <View style={[styles.crmStatCard, { flex: 1 }]}>
-            <Text style={[styles.crmStatValue, { color: '#E9821B' }]}>{analytics?.inquiries.openInquiries ?? '—'}</Text>
-            <Text style={styles.crmStatLabel}>Open Inquiries</Text>
-          </View>
-          <View style={[styles.crmStatCard, { flex: 1 }]}>
-            <Text style={styles.crmStatValue}>{analytics?.inquiries.internalChatsLast30 ?? '—'}</Text>
-            <Text style={styles.crmStatLabel}>Internal Chats (30d)</Text>
-          </View>
-        </View>
-
-        {/* ── Top Dialled Numbers ── */}
-        {(analytics?.calls.topNumbers.length ?? 0) > 0 && (
-          <>
-            <Text style={styles.crmSectionLabel}>🔝 Top Dialled Numbers</Text>
-            {analytics!.calls.topNumbers.map((entry, i) => (
-              <View key={entry.number} style={styles.crmTopNumRow}>
-                <Text style={styles.crmTopNumRank}>#{i + 1}</Text>
-                <Text style={styles.crmTopNumVal}>{entry.number}</Text>
-                <View style={styles.crmTopNumBadge}><Text style={styles.crmTopNumBadgeText}>{entry.count} call{entry.count !== 1 ? 's' : ''}</Text></View>
-              </View>
-            ))}
-          </>
-        )}
-
-        <Text style={styles.crmFootnote}>Data refreshes every 60 seconds · Calls tracked for your account only</Text>
-      </ScrollView>
-    );
   }
 
   async function startCall() {
@@ -429,26 +414,30 @@ export default function HomeScreen() {
 
       const callId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       if (demoMode) {
-        const demoLog = await apiRequest<CallLogEntry>('/api/calls/demo', {
-          method: 'POST',
-          body: JSON.stringify({ to: destination }),
-        }, token);
+        const demoLog = await apiRequest<CallLogEntry>(
+          '/api/calls/demo',
+          { method: 'POST', body: JSON.stringify({ to: destination }) },
+          token
+        );
         setCallHistory((current) => [demoLog, ...current]);
-        setCalls((current) => [...current, {
-          id: callId,
-          destination,
-          demo: true,
-          demoRings: 1,
-          logId: demoLog.id,
-          startedAt: Date.now(),
-          status: 'ringing',
-          muted: false,
-          mutedBeforeHold: false,
-          held: false,
-          route: 'speaker',
-          audioDevices: [],
-          session: null,
-        }]);
+        setCalls((current) => [
+          ...current,
+          {
+            id: callId,
+            destination,
+            demo: true,
+            demoRings: 1,
+            logId: demoLog.id,
+            startedAt: Date.now(),
+            status: 'ringing',
+            muted: false,
+            mutedBeforeHold: false,
+            held: false,
+            route: 'speaker',
+            audioDevices: [],
+            session: null,
+          },
+        ]);
         setActiveCallId(callId);
         setNumber('');
         setAddingCall(false);
@@ -469,30 +458,39 @@ export default function HomeScreen() {
         demoRingTimers.current.set(callId, ringTimer);
         return;
       }
-      if (!token) throw new Error('Sign in before placing a call.');
 
-      setCalls((current) => [...current, {
-        id: callId,
-        destination,
-        demo: false,
-        status: 'connecting',
-        muted: false,
-        mutedBeforeHold: false,
-        held: false,
-        route: Platform.OS === 'web' ? 'speaker' : 'earpiece',
-        audioDevices: [],
-        session: null,
-      }]);
+      setCalls((current) => [
+        ...current,
+        {
+          id: callId,
+          destination,
+          demo: false,
+          status: 'connecting',
+          muted: false,
+          mutedBeforeHold: false,
+          held: false,
+          route: Platform.OS === 'web' ? 'speaker' : 'earpiece',
+          audioDevices: [],
+          session: null,
+        },
+      ]);
       setActiveCallId(callId);
 
-      const result = await apiRequest<{ token: string }>('/api/calls/token', {
-        method: 'POST',
-        body: JSON.stringify({}),
-      }, token);
-      const session = await connectVoice(result.token, destination, callId, (status) => {
-        updateCall(callId, { status });
-        if (status === 'ended') setActiveCallId((current) => current === callId ? null : current);
-      }, setCallError);
+      const result = await apiRequest<{ token: string }>(
+        '/api/calls/token',
+        { method: 'POST', body: JSON.stringify({}) },
+        token
+      );
+      const session = await connectVoice(
+        result.token,
+        destination,
+        callId,
+        (status) => {
+          updateCall(callId, { status });
+          if (status === 'ended') setActiveCallId((current) => (current === callId ? null : current));
+        },
+        setCallError
+      );
       const audioDevices = await session.getAudioDevices().catch(() => []);
       updateCall(callId, { session, audioDevices });
       setNumber('');
@@ -504,7 +502,9 @@ export default function HomeScreen() {
         updateCall(previousCall.id, { held: false, mutedBeforeHold: false });
       } else if (previousCall?.session && previousCall.held === false) {
         await previousCall.session.setHeld(false).catch(() => undefined);
-        if (previousCall.session.holdMode === 'mute') await previousCall.session.setMuted(previousCall.muted).catch(() => undefined);
+        if (previousCall.session.holdMode === 'mute') {
+          await previousCall.session.setMuted(previousCall.muted).catch(() => undefined);
+        }
         updateCall(previousCall.id, { held: false, muted: previousCall.muted, mutedBeforeHold: false });
       }
       setCallError(requestError instanceof Error ? requestError.message : 'Call could not be started.');
@@ -586,21 +586,29 @@ export default function HomeScreen() {
     setTransferring(true);
     try {
       if (call.demo) {
-        // Demo mode: log the transfer and end the current leg
         if (call.logId) {
-          await updateDemoCallLog(call.logId, 'completed', call.startedAt ? Math.round((Date.now() - call.startedAt) / 1000) : 0);
+          await updateDemoCallLog(
+            call.logId,
+            'completed',
+            call.startedAt ? Math.round((Date.now() - call.startedAt) / 1000) : 0
+          );
         }
         updateCall(call.id, { status: 'ended' });
         setShowTransferModal(false);
         setTransferNumber('');
         setCallError(`Demo: Call transferred to ${destination}`);
       } else if (call.session && token) {
-        // Live mode: ask backend to redirect via Twilio REST API
-        await apiRequest('/api/calls/transfer', {
-          method: 'POST',
-          body: JSON.stringify({ callSid: (call.session as unknown as { parameters?: { CallSid?: string } }).parameters?.CallSid, destination }),
-        }, token);
-        // End the local leg — Twilio will reconnect the caller to the new destination
+        await apiRequest(
+          '/api/calls/transfer',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              callSid: (call.session as unknown as { parameters?: { CallSid?: string } }).parameters?.CallSid,
+              destination,
+            }),
+          },
+          token
+        );
         await endCall(call);
         setShowTransferModal(false);
         setTransferNumber('');
@@ -634,9 +642,8 @@ export default function HomeScreen() {
     }
     if (call.demo && call.logId) {
       const completed = call.status === 'connected';
-      const durationSeconds = completed && call.startedAt
-        ? Math.max(0, Math.floor((Date.now() - call.startedAt) / 1000))
-        : 0;
+      const durationSeconds =
+        completed && call.startedAt ? Math.max(0, Math.floor((Date.now() - call.startedAt) / 1000)) : 0;
       await updateDemoCallLog(call.logId, completed ? 'completed' : 'canceled', durationSeconds);
     }
     await call.session?.disconnect().catch((error) => {
@@ -654,389 +661,1890 @@ export default function HomeScreen() {
 
   function pressDigit(digit: string) {
     if (activeCall && !addingCall && activeCall.session) {
-      void activeCall.session.sendDigits(digit).catch((error) => setCallError(error instanceof Error ? error.message : 'Could not send keypad tone.'));
+      void activeCall.session
+        .sendDigits(digit)
+        .catch((error) => setCallError(error instanceof Error ? error.message : 'Could not send keypad tone.'));
       return;
     }
     setNumber((value) => value + digit);
     playDialTone(digit);
   }
 
-  return (
-    <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
-      {/* ── Animated Header ── */}
-      <Animated.View style={[styles.header, {
-        transform: [{ translateY: scrollY.interpolate({ inputRange: [0, 60], outputRange: [0, -4], extrapolate: 'clamp' }) }],
-        shadowOpacity: scrollY.interpolate({ inputRange: [0, 40], outputRange: [0, 0.14], extrapolate: 'clamp' }),
-      }]}>
-        <View style={styles.brandIcon}><Text style={styles.brandIconText}>A</Text></View>
-        <Text style={styles.headerTitle}>{user?.role === 'agent' ? 'Agent panel' : 'Workspace'}</Text>
-        <Text numberOfLines={1} style={styles.currentUser}>{user?.displayName}</Text>
-        <View style={styles.agentBadge}><Text style={styles.agentInitials}>{user?.displayName.slice(0, 2).toUpperCase()}</Text></View>
-        <Pressable accessibilityRole="button" onPress={() => { void signOut(); }} style={styles.signOutButton}>
-          <Text style={styles.signOutText}>Sign out</Text>
-        </Pressable>
-      </Animated.View>
-
-      <Animated.ScrollView
-        onScroll={Animated.event([{ nativeEvent: { contentOffset: { y: scrollY } } }], { useNativeDriver: false })}
-        scrollEventThrottle={16}
-        contentContainerStyle={[styles.content, compact && styles.compactContent, compact && { paddingBottom: 82 + insets.bottom }]}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}>
-        <View style={styles.queueHeader}>
-          <View style={styles.queueHeadingRow}>
-            <Text style={styles.queueHeading}>Voice Queues</Text>
-            <Text style={styles.loggedIn}>(Agents online: {agents.filter((a) => a.online).length})</Text>
+  function renderRightContent() {
+    if (workspaceTab === 'Agents') {
+      return (
+        <View style={styles.tableCard}>
+          {/* Search Input Row */}
+          <View style={styles.tableSearchRow}>
+            <GloIcon name="search" size={16} color="#9BA5AE" />
+            <TextInput
+              accessibilityLabel="Search agents"
+              value={tableSearch}
+              onChangeText={setTableSearch}
+              placeholder="Search"
+              placeholderTextColor="#B0B8C0"
+              style={[styles.tableSearchInput, Platform.OS === 'web' && ({ outlineStyle: 'none' } as never)]}
+            />
           </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Choose voice queue"
-            onPress={() => setQueueMenuOpen((open) => !open)}
-            style={[styles.queueSelect, compact && styles.compactQueueSelect]}>
-            <Text numberOfLines={1} style={styles.queueName}>OtherInquiries_Queue</Text>
-            <Text style={styles.chevron}>⌄</Text>
-          </Pressable>
-          {queueMenuOpen && (
-            <Pressable onPress={() => setQueueMenuOpen(false)} style={styles.queueOption}>
-              <Text style={styles.queueName}>OtherInquiries_Queue</Text>
-              <Text style={styles.checkmark}>✓</Text>
-            </Pressable>
-          )}
-        </View>
 
-        <View style={[styles.workspaceTabs, compact && styles.compactWorkspaceTabs]}>
-          {(['CRM', 'Queues', 'Agents'] as WorkspaceTab[]).map((tab) => (
+          {/* Table Header */}
+          <View style={styles.tableHeaderRow}>
             <Pressable
-              key={tab}
-              onPress={() => setWorkspaceTab(tab)}
-              style={[styles.workspaceTab, compact && styles.compactWorkspaceTab, workspaceTab === tab && styles.workspaceTabActive]}>
-              <Text style={[styles.workspaceTabText, workspaceTab === tab && styles.workspaceTabTextActive]}>
-                {tab}{tab === 'Queues' ? ' (1)' : tab === 'Agents' ? ' (2)' : ''}
-              </Text>
+              onPress={() => setAgentSortAsc((v) => !v)}
+              style={[styles.tableHeaderCell, { flex: 1.4, flexDirection: 'row', alignItems: 'center', gap: 6 }]}>
+              <Text style={styles.tableHeaderText}>Name</Text>
+              <Text style={styles.sortArrow}>{agentSortAsc ? '⌃' : '⌄'}</Text>
             </Pressable>
-          ))}
-        </View>
-        <View style={[styles.workspacePanel, compact && styles.compactWorkspacePanel]}>{workspaceContent()}</View>
-
-        <View style={[styles.phonePanel, compact && styles.compactPhonePanel]}>
-          <View style={[styles.phoneTabs, compact && styles.compactPhoneTabs]}>
-            <Pressable accessibilityRole="button" onPress={() => setShowCallHistory(true)} style={[styles.phoneTab, showCallHistory && styles.phoneTabActive]}>
-              <Text style={showCallHistory ? styles.phoneTabTextActive : styles.phoneTabText}>Calls ({callHistory.length})</Text>
-            </Pressable>
-            <Pressable accessibilityRole="button" onPress={() => setShowCallHistory(false)} style={[styles.phoneTab, !showCallHistory && styles.phoneTabActive]}>
-              <Text style={!showCallHistory ? styles.phoneTabTextActive : styles.phoneTabText}>Phone</Text>
-            </Pressable>
-          </View>
-          <View style={[styles.phoneTools, compact && styles.compactPhoneTools]}>
-            <Animated.View style={[styles.onlineDot, demoMode ? styles.softphoneOnline : styles.softphoneOffline, Boolean(activeCall) && { transform: [{ scale: pulseAnim }] }]} />
-            <Text style={styles.phoneReadyText}>{activeCall ? `${activeCall.demo ? 'DEMO · ' : ''}${activeCall.status.toUpperCase()}` : demoMode ? 'DEMO MODE' : 'LIVE SOFTPHONE'}</Text>
-            {activeCall && <Text style={styles.callTimerLabel}>{activeCall.destination}</Text>}
-          </View>
-
-          {activeCall && !addingCall && !showCallHistory ? (
-            <View style={styles.activeCall}>
-              <Text style={styles.activeCallStatus}>{activeCall.held ? 'On hold' : activeCall.demo && activeCall.status === 'ringing' ? `Ringing ${activeCall.demoRings ?? 1}/10` : activeCall.status === 'connected' ? activeCall.demo ? 'Demo connected' : 'Connected' : activeCall.status === 'ended' ? 'Call ended' : 'Calling'}</Text>
-              <Text style={styles.activeCallNumber}>{activeCall.destination}</Text>
-              {activeCall.demo && <Text style={styles.demoHint}>DEMO SIMULATION · NO PHONE NETWORK</Text>}
-              {liveCalls.length > 1 && (
-                <View style={styles.callSwitcher}>
-                  {liveCalls.map((call) => (
-                    <Pressable key={call.id} onPress={() => { void switchCall(call); }} style={[styles.callChip, call.id === activeCall.id && styles.callChipActive]}>
-                      <Text style={[styles.callChipText, call.id === activeCall.id && styles.callChipTextActive]}>{call.held ? 'Held · ' : ''}{call.destination}</Text>
-                    </Pressable>
-                  ))}
-                </View>
-              )}
-              <View style={styles.callControls}>
-                <Pressable accessibilityRole="button" accessibilityLabel={activeCall.muted ? 'Unmute call' : 'Mute call'} disabled={!callControlsReady} onPress={() => { void toggleMute(activeCall); }} style={[styles.callControl, activeCall.muted && styles.callControlActive, !callControlsReady && styles.disabledCallControl]}>
-                  <Text style={styles.callControlGlyph}>{activeCall.muted ? '×' : '●'}</Text><Text style={styles.callControlText}>{activeCall.muted ? 'Unmute' : 'Mute'}</Text>
-                </Pressable>
-                <Pressable accessibilityRole="button" accessibilityLabel={activeCall.held ? 'Resume call' : 'Hold call'} disabled={!callControlsReady} onPress={() => { void toggleHold(activeCall); }} style={[styles.callControl, activeCall.held && styles.callControlActive, !callControlsReady && styles.disabledCallControl]}>
-                  <Text style={styles.callControlGlyph}>{activeCall.held ? '▶' : 'Ⅱ'}</Text><Text style={styles.callControlText}>{activeCall.held ? 'Resume' : 'Hold'}</Text>
-                </Pressable>
-                <Pressable accessibilityRole="button" accessibilityLabel="Toggle speaker" disabled={!callControlsReady} onPress={() => { void selectAudioRoute(activeCall, activeCall.route === 'speaker' ? 'earpiece' : 'speaker'); }} style={[styles.callControl, activeCall.route === 'speaker' && styles.callControlActive, !callControlsReady && styles.disabledCallControl]}>
-                  <Text style={styles.callControlGlyph}>◖))</Text><Text style={styles.callControlText}>Speaker</Text>
-                </Pressable>
-                <Pressable accessibilityRole="button" accessibilityLabel="Transfer call" disabled={!callControlsReady} onPress={() => { setTransferNumber(''); setShowTransferModal(true); setCallError(''); }} style={[styles.callControl, showTransferModal && styles.callControlActive, !callControlsReady && styles.disabledCallControl]}>
-                  <Text style={styles.callControlGlyph}>⇄</Text><Text style={styles.callControlText}>Transfer</Text>
-                </Pressable>
-                <Pressable accessibilityRole="button" accessibilityLabel="Add call" disabled={!callControlsReady} onPress={() => { setNumber(''); setAddingCall(true); setCallError(''); }} style={[styles.callControl, !callControlsReady && styles.disabledCallControl]}>
-                  <Text style={styles.callControlGlyph}>＋</Text><Text style={styles.callControlText}>Add call</Text>
-                </Pressable>
-                <Pressable accessibilityRole="button" accessibilityLabel="End call" disabled={!activeCall.demo && !activeCall.session} onPress={() => { void endCall(activeCall); }} style={[styles.callControl, styles.endCallControl, !activeCall.demo && !activeCall.session && styles.disabledCallControl]}>
-                  <Text style={styles.callControlGlyph}>☎</Text><Text style={styles.callControlText}>End</Text>
-                </Pressable>
-              </View>
-
-              {/* ── Transfer Call Modal ── */}
-              {showTransferModal && (
-                <View style={styles.transferModal}>
-                  <Text style={styles.transferModalTitle}>Transfer Call</Text>
-                  <Text style={styles.transferModalHint}>Enter the number to transfer this call to:</Text>
-                  <View style={styles.transferInputRow}>
-                    <TextInput
-                      accessibilityLabel="Transfer destination number"
-                      value={transferNumber}
-                      onChangeText={setTransferNumber}
-                      placeholder="+27 or 08X XXX XXXX"
-                      placeholderTextColor="#B7BEC3"
-                      keyboardType="phone-pad"
-                      style={styles.transferInput}
-                      autoFocus
-                    />
-                  </View>
-                  <View style={styles.transferActions}>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel="Cancel transfer"
-                      onPress={() => { setShowTransferModal(false); setTransferNumber(''); }}
-                      style={styles.transferCancelBtn}>
-                      <Text style={styles.transferCancelText}>Cancel</Text>
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel="Confirm transfer"
-                      disabled={!transferNumber.trim() || transferring}
-                      onPress={() => { void executeTransfer(activeCall, transferNumber); }}
-                      style={[styles.transferConfirmBtn, (!transferNumber.trim() || transferring) && styles.disabledCallControl]}>
-                      <Text style={styles.transferConfirmText}>{transferring ? 'Transferring…' : '⇄ Transfer'}</Text>
-                    </Pressable>
-                  </View>
-                </View>
-              )}
-
-              {activeCall.demo ? <Text style={styles.webHoldHint}>All controls are simulated; no audio call is placed.</Text> : activeCall.session?.holdMode === 'mute' ? <Text style={styles.webHoldHint}>Browser hold mutes your microphone; mobile hold uses Twilio call hold.</Text> : null}
+            <View style={[styles.tableHeaderCell, { flex: 0.8 }]}>
+              <Text style={styles.tableHeaderText}>Agent ID</Text>
             </View>
-          ) : showCallHistory ? (
-            <ScrollView style={styles.callHistoryList} contentContainerStyle={styles.callHistoryContent}>
-              {callHistoryLoading && callHistory.length === 0 ? <Text style={styles.callHistoryHint}>Loading calls…</Text> : null}
-              {!callHistoryLoading && callHistory.length === 0 ? <Text style={styles.callHistoryHint}>No calls recorded yet.</Text> : null}
-              {callHistory.map((call) => {
-                const target = call.direction === 'outbound' ? call.to : call.from;
-                const direction = call.direction === 'outbound' ? 'Outgoing' : 'Incoming';
-                const status = call.status.replace('-', ' ');
-                const time = new Date(call.startedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-                return (
-                  <View key={call.id} style={styles.callHistoryRow}>
-                    <View style={styles.callHistoryMain}>
-                      <Text numberOfLines={1} style={styles.callHistoryNumber}>{target}</Text>
-                      <Text style={styles.callHistoryMeta}>{direction} · {status}{call.mode === 'demo' ? ' · Demo' : ''}</Text>
-                    </View>
-                    <View style={styles.callHistoryDetails}>
-                      <Text style={styles.callHistoryTime}>{time}</Text>
-                      <Text style={styles.callHistoryDuration}>{call.durationSeconds ? `${Math.floor(call.durationSeconds / 60)}:${String(call.durationSeconds % 60).padStart(2, '0')}` : '—'}</Text>
-                    </View>
-                  </View>
-                );
-              })}
-              {!!callHistoryError && <Text accessibilityRole="alert" style={styles.callHistoryError}>{callHistoryError}</Text>}
-            </ScrollView>
-          ) : (
-            <>
-              {addingCall && activeCall && (
-                <View style={styles.addCallBanner}>
-                  <Text style={styles.addCallBannerText}>Current call will be held when the new call connects.</Text>
-                  <Pressable onPress={() => { setAddingCall(false); setNumber(''); }}><Text style={styles.cancelAddCall}>Cancel</Text></Pressable>
+            <View style={[styles.tableHeaderCell, { flex: 1.2 }]}>
+              <Text style={styles.tableHeaderText}>Status</Text>
+            </View>
+            <View style={[styles.tableHeaderCell, { flex: 0.9, borderRightWidth: 0 }]}>
+              <Text style={styles.tableHeaderText}>Agent Type</Text>
+            </View>
+          </View>
+
+          {/* Zebra-striped Rows */}
+          <ScrollView style={styles.tableScroll} contentContainerStyle={styles.tableScrollContent}>
+            {agentsLoading && filteredAgents.length === 0 ? (
+              <Text style={styles.tableEmptyText}>Checking agent availability…</Text>
+            ) : null}
+            {!agentsLoading && filteredAgents.length === 0 ? (
+              <Text style={styles.tableEmptyText}>No agents found.</Text>
+            ) : null}
+
+            {filteredAgents.map((agent, idx) => (
+              <Pressable
+                key={agent.id}
+                onPress={() => {
+                  void chatWithAgent(agent.id);
+                }}
+                style={({ hovered }: { hovered?: boolean }) => [
+                  styles.tableRow,
+                  idx % 2 === 1 && styles.tableRowZebra,
+                  hovered && styles.tableRowHover,
+                ]}>
+                <View style={[styles.tableCell, { flex: 1.4, flexDirection: 'row', alignItems: 'center', gap: 8 }]}>
+                  <View
+                    style={[
+                      styles.statusDot,
+                      { backgroundColor: agent.online ? GloColors.online : GloColors.offline },
+                    ]}
+                  />
+                  <Text numberOfLines={1} style={styles.tableCellText}>
+                    {agent.displayName}
+                  </Text>
                 </View>
-              )}
-              <View style={styles.numberEntry}>
-                <TextInput
-                  accessibilityLabel="Phone number"
-                  value={number}
-                  onChangeText={setNumber}
-                  placeholder="Enter number or drag-in people"
-                  placeholderTextColor="#B7BEC3"
-                  keyboardType="phone-pad"
-                  style={[styles.numberInput, compact && styles.compactNumberInput]}
-                  textAlign="center"
+                <View style={[styles.tableCell, { flex: 0.8 }]}>
+                  <Text style={styles.tableCellText}>{agent.agentCode}</Text>
+                </View>
+                <View style={[styles.tableCell, { flex: 1.2 }]}>
+                  <Text
+                    style={[
+                      styles.tableCellText,
+                      !agent.online && { color: GloColors.textSecondary },
+                    ]}>
+                    {agent.statusText}
+                  </Text>
+                </View>
+                <View style={[styles.tableCell, { flex: 0.9 }]}>
+                  <Text style={styles.tableCellText}>{agent.agentType}</Text>
+                </View>
+              </Pressable>
+            ))}
+
+            {/* Blank filler zebra rows for authentic desktop table look */}
+            {desktop &&
+              Array.from({ length: Math.max(0, 12 - filteredAgents.length) }).map((_, i) => (
+                <View
+                  key={`filler-${i}`}
+                  style={[
+                    styles.tableFillerRow,
+                    (filteredAgents.length + i) % 2 === 1 && styles.tableRowZebra,
+                  ]}
                 />
-                {number.length > 0 && (
-                  <Pressable accessibilityLabel="Delete last digit" onPress={() => setNumber((value) => value.slice(0, -1))}>
-                    <Text style={styles.deleteGlyph}>⌫</Text>
-                  </Pressable>
-                )}
-              </View>
-              <View style={[styles.keypad, compact && styles.compactKeypad]}>
-                {digits.map(([digit, letters]) => (
-                  <Pressable
-                    key={digit}
-                    accessibilityLabel={`Dial ${digit}`}
-                    onPress={() => pressDigit(digit)}
-                    style={({ pressed }) => [styles.digitKey, compact && styles.compactDigitKey, pressed && styles.digitKeyPressed]}>
-                    <Text style={styles.digitText}>{digit}</Text>
-                    {letters ? <Text style={styles.digitLetters}>{letters}</Text> : null}
-                  </Pressable>
+              ))}
+
+            {/* Agent Shifts Section */}
+            {user?.role === 'agent' && (shifts.length > 0 || shiftsLoading) && (
+              <View style={styles.shiftsSection}>
+                <Text style={styles.shiftsTitle}>Attendance & Shift Logs</Text>
+                {shiftsLoading && shifts.length === 0 ? (
+                  <Text style={styles.tableEmptyText}>Loading shift logs…</Text>
+                ) : null}
+                {shifts.slice(0, 10).map((shift) => (
+                  <View key={shift.id} style={styles.shiftRow}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.shiftName}>{shift.agentName}</Text>
+                      <Text style={styles.shiftMeta}>
+                        Login:{' '}
+                        {new Date(shift.loginAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          month: 'short',
+                          day: 'numeric',
+                        })}
+                      </Text>
+                    </View>
+                    <Text
+                      style={[
+                        styles.shiftStatus,
+                        { color: shift.status === 'active' ? GloColors.success : GloColors.textSecondary },
+                      ]}>
+                      {shift.status === 'active'
+                        ? '● Active now'
+                        : `${shift.durationMinutes} min`}
+                    </Text>
+                  </View>
                 ))}
               </View>
+            )}
+          </ScrollView>
+        </View>
+      );
+    }
+
+    if (workspaceTab === 'Queues') {
+      return (
+        <View style={styles.tableCard}>
+          <View style={styles.tableSearchRow}>
+            <GloIcon name="search" size={16} color="#9BA5AE" />
+            <TextInput
+              accessibilityLabel="Search queues"
+              value={tableSearch}
+              onChangeText={setTableSearch}
+              placeholder="Search queues"
+              placeholderTextColor="#B0B8C0"
+              style={[styles.tableSearchInput, Platform.OS === 'web' && ({ outlineStyle: 'none' } as never)]}
+            />
+          </View>
+
+          {/* Add Queue Form */}
+          <View style={styles.addQueueBar}>
+            <TextInput
+              accessibilityLabel="New queue name"
+              value={newQueueName}
+              onChangeText={setNewQueueName}
+              onSubmitEditing={() => {
+                void handleCreateQueue();
+              }}
+              placeholder="Add call center queue (e.g. Support, Sales, Billing)"
+              placeholderTextColor="#9BA5AE"
+              style={[styles.addQueueInput, Platform.OS === 'web' && ({ outlineStyle: 'none' } as never)]}
+            />
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.strategyRow}>
+              {QUEUE_STRATEGIES.map((strategy) => (
+                <Pressable
+                  key={strategy}
+                  onPress={() => setNewQueueStrategy(strategy)}
+                  style={[
+                    styles.strategyChip,
+                    newQueueStrategy === strategy && styles.strategyChipActive,
+                  ]}>
+                  <Text
+                    style={[
+                      styles.strategyChipText,
+                      newQueueStrategy === strategy && styles.strategyChipTextActive,
+                    ]}>
+                    {strategy}
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Add queue"
+              disabled={!newQueueName.trim() || addingQueue}
+              onPress={() => {
+                void handleCreateQueue();
+              }}
+              style={[
+                styles.addQueueBtn,
+                (!newQueueName.trim() || addingQueue) && styles.disabledBtn,
+              ]}>
+              <Text style={styles.addQueueBtnText}>{addingQueue ? 'Adding…' : '+ Add'}</Text>
+            </Pressable>
+          </View>
+
+          {!!(queueActionError || queuesError) && (
+            <Text style={styles.queueErrorText}>{queueActionError || queuesError}</Text>
+          )}
+
+          <View style={styles.tableHeaderRow}>
+            <View style={[styles.tableHeaderCell, { flex: 1.5 }]}>
+              <Text style={styles.tableHeaderText}>Queue Name</Text>
+            </View>
+            <View style={[styles.tableHeaderCell, { flex: 0.7 }]}>
+              <Text style={styles.tableHeaderText}>Logged In</Text>
+            </View>
+            <View style={[styles.tableHeaderCell, { flex: 0.7 }]}>
+              <Text style={styles.tableHeaderText}>Waiting</Text>
+            </View>
+            <View style={[styles.tableHeaderCell, { flex: 1, borderRightWidth: 0 }]}>
+              <Text style={styles.tableHeaderText}>Status</Text>
+            </View>
+          </View>
+
+          <ScrollView style={styles.tableScroll}>
+            {queuesLoading && queues.length === 0 ? (
+              <Text style={styles.tableEmptyText}>Loading queues…</Text>
+            ) : null}
+            {!queuesLoading && filteredQueues.length === 0 ? (
+              <Text style={styles.tableEmptyText}>
+                {queues.length === 0
+                  ? 'No call center queues created yet. Use the bar above to add one.'
+                  : 'No queues match your search.'}
+              </Text>
+            ) : null}
+            {filteredQueues.map((queue, idx) => (
               <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={demoMode ? 'Start demo call' : 'Start call'}
-                disabled={!number.trim() || dialing}
-                onPress={() => { void startCall(); }}
-                style={[styles.callButton, compact && styles.compactCallButton, (!number.trim() || dialing) && styles.callButtonDisabled]}>
-                <Text style={styles.callGlyph}>{dialing ? '…' : '☎'}</Text>
+                key={queue.id}
+                onPress={() => {
+                  void toggleQueue(queue.id);
+                }}
+                style={({ hovered }: { hovered?: boolean }) => [
+                  styles.tableRow,
+                  idx % 2 === 1 && styles.tableRowZebra,
+                  hovered && styles.tableRowHover,
+                ]}>
+                <View style={[styles.tableCell, { flex: 1.5, flexDirection: 'row', alignItems: 'center', gap: 8 }]}>
+                  <View
+                    style={[
+                      styles.statusDot,
+                      { backgroundColor: queue.joined ? GloColors.online : GloColors.offline },
+                    ]}
+                  />
+                  <Text numberOfLines={1} style={styles.tableCellText}>
+                    {queue.name}
+                  </Text>
+                </View>
+                <View style={[styles.tableCell, { flex: 0.7 }]}>
+                  <Text style={styles.tableCellText}>{queue.loggedInCount}</Text>
+                </View>
+                <View style={[styles.tableCell, { flex: 0.7 }]}>
+                  <Text style={styles.tableCellText}>{queue.waitingCount}</Text>
+                </View>
+                <View
+                  style={[
+                    styles.tableCell,
+                    { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+                  ]}>
+                  <Text
+                    style={[
+                      styles.tableCellText,
+                      { color: queue.joined ? GloColors.success : GloColors.textSecondary, fontWeight: '600' },
+                    ]}>
+                    {queue.joined ? 'Logged In' : 'Logged Out'}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Delete ${queue.name}`}
+                    onPress={(e) => {
+                      e.stopPropagation?.();
+                      void handleDeleteQueue(queue.id, queue.name);
+                    }}
+                    style={styles.deleteQueueBtn}>
+                    <Text style={styles.deleteQueueBtnText}>×</Text>
+                  </Pressable>
+                </View>
               </Pressable>
+            ))}
+            {desktop &&
+              Array.from({ length: Math.max(0, 11 - filteredQueues.length) }).map((_, i) => (
+                <View
+                  key={`qfill-${i}`}
+                  style={[
+                    styles.tableFillerRow,
+                    (filteredQueues.length + i) % 2 === 1 && styles.tableRowZebra,
+                  ]}
+                />
+              ))}
+          </ScrollView>
+        </View>
+      );
+    }
+
+    // CRM Analytics Dashboard
+    return (
+      <View style={styles.tableCard}>
+        <View style={styles.tableHeaderRow}>
+          <View style={[styles.tableHeaderCell, { flex: 1, borderRightWidth: 0, flexDirection: 'row', justifyContent: 'space-between' }]}>
+            <Text style={styles.tableHeaderText}>CRM Analytics Dashboard</Text>
+            {analyticsLoading && <Text style={styles.crmRefreshing}>Refreshing…</Text>}
+          </View>
+        </View>
+        <ScrollView style={styles.tableScroll} contentContainerStyle={styles.crmContent}>
+          {!!analyticsError && <Text style={styles.crmError}>{analyticsError}</Text>}
+
+          <Text style={styles.crmSectionLabel}>Calls Summary</Text>
+          <View style={styles.crmStatRow}>
+            <View style={styles.crmStatCard}>
+              <Text style={styles.crmStatValue}>{analytics?.calls.today ?? '—'}</Text>
+              <Text style={styles.crmStatLabel}>Today</Text>
+            </View>
+            <View style={styles.crmStatCard}>
+              <Text style={styles.crmStatValue}>{analytics?.calls.thisWeek ?? '—'}</Text>
+              <Text style={styles.crmStatLabel}>This Week</Text>
+            </View>
+            <View style={styles.crmStatCard}>
+              <Text style={styles.crmStatValue}>{analytics?.calls.last30Days ?? '—'}</Text>
+              <Text style={styles.crmStatLabel}>Last 30 Days</Text>
+            </View>
+            <View style={styles.crmStatCard}>
+              <Text style={styles.crmStatValue}>
+                {analytics
+                  ? `${Math.floor(analytics.calls.avgDurationSeconds / 60)}m ${analytics.calls.avgDurationSeconds % 60}s`
+                  : '—'}
+              </Text>
+              <Text style={styles.crmStatLabel}>Avg Duration</Text>
+            </View>
+            <View style={styles.crmStatCard}>
+              <Text style={styles.crmStatValue}>{analytics?.calls.busiestHour ?? '—'}</Text>
+              <Text style={styles.crmStatLabel}>Busiest Hour</Text>
+            </View>
+          </View>
+
+          <Text style={styles.crmSectionLabel}>Calls — Last 7 Days</Text>
+          <View style={styles.crmBarChart}>
+            {(
+              analytics?.calls.byDay ??
+              ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((label) => ({ label, count: 0 }))
+            ).map((day) => {
+              const maxCount = Math.max(...(analytics?.calls.byDay.map((d) => d.count) ?? [1]), 1);
+              const pct = maxCount > 0 ? day.count / maxCount : 0;
+              return (
+                <View key={day.label} style={styles.crmBarCol}>
+                  <Text style={styles.crmBarCount}>{day.count || ''}</Text>
+                  <View style={styles.crmBarTrack}>
+                    <View
+                      style={[
+                        styles.crmBarFill,
+                        { height: `${Math.max(pct * 100, day.count > 0 ? 6 : 0)}%` as `${number}%` },
+                      ]}
+                    />
+                  </View>
+                  <Text style={styles.crmBarLabel}>{day.label}</Text>
+                </View>
+              );
+            })}
+          </View>
+
+          <Text style={styles.crmSectionLabel}>WhatsApp & Internal Inquiries</Text>
+          <View style={styles.crmStatRow}>
+            <View style={styles.crmStatCard}>
+              <Text style={[styles.crmStatValue, { color: GloColors.success }]}>
+                {analytics?.inquiries.whatsappToday ?? '—'}
+              </Text>
+              <Text style={styles.crmStatLabel}>WhatsApp Today</Text>
+            </View>
+            <View style={styles.crmStatCard}>
+              <Text style={[styles.crmStatValue, { color: GloColors.success }]}>
+                {analytics?.inquiries.whatsappThisWeek ?? '—'}
+              </Text>
+              <Text style={styles.crmStatLabel}>This Week</Text>
+            </View>
+            <View style={styles.crmStatCard}>
+              <Text style={[styles.crmStatValue, { color: GloColors.success }]}>
+                {analytics?.inquiries.whatsappLast30 ?? '—'}
+              </Text>
+              <Text style={styles.crmStatLabel}>Last 30 Days</Text>
+            </View>
+            <View style={styles.crmStatCard}>
+              <Text style={[styles.crmStatValue, { color: GloColors.amber }]}>
+                {analytics?.inquiries.openInquiries ?? '—'}
+              </Text>
+              <Text style={styles.crmStatLabel}>Open Inquiries</Text>
+            </View>
+            <View style={styles.crmStatCard}>
+              <Text style={styles.crmStatValue}>
+                {analytics?.inquiries.internalChatsLast30 ?? '—'}
+              </Text>
+              <Text style={styles.crmStatLabel}>Internal (30d)</Text>
+            </View>
+          </View>
+
+          {(analytics?.calls.topNumbers.length ?? 0) > 0 && (
+            <>
+              <Text style={styles.crmSectionLabel}>Top Dialled Numbers</Text>
+              <View style={styles.crmSubTable}>
+                {analytics!.calls.topNumbers.map((entry, i) => (
+                  <View
+                    key={entry.number}
+                    style={[styles.crmTopNumRow, i % 2 === 1 && styles.tableRowZebra]}>
+                    <Text style={styles.crmTopNumRank}>#{i + 1}</Text>
+                    <Text style={styles.crmTopNumVal}>{entry.number}</Text>
+                    <View style={styles.crmTopNumBadge}>
+                      <Text style={styles.crmTopNumBadgeText}>
+                        {entry.count} call{entry.count !== 1 ? 's' : ''}
+                      </Text>
+                    </View>
+                  </View>
+                ))}
+              </View>
             </>
           )}
 
-          {!!callError && <Text accessibilityRole="alert" style={styles.callError}>{callError}</Text>}
+          <Text style={styles.crmFootnote}>
+            Refreshes every 60 seconds · Calls tracked for {user?.displayName || 'your account'}
+          </Text>
+        </ScrollView>
+      </View>
+    );
+  }
 
-          <View style={[styles.phoneFooter, compact && styles.compactPhoneFooter]}>
-            <Pressable onPress={() => setNumber('')} style={styles.footerButton}>
-              <Text style={styles.footerText}>ACCESS CODES</Text>
-            </Pressable>
-            <Pressable onPress={() => setDoNotDisturb((enabled) => !enabled)} style={styles.footerButton}>
-              <Text style={[styles.footerText, doNotDisturb && styles.footerTextActive]}>{doNotDisturb ? 'DND ON' : 'DND'}</Text>
-            </Pressable>
-            <Pressable disabled={liveCalls.length > 0} onPress={() => setDemoMode((enabled) => !enabled)} style={styles.footerButton}>
-              <Text style={[styles.footerText, demoMode && styles.footerTextActive]}>{demoMode ? 'DEMO MODE' : 'LIVE CALLS'}</Text>
-            </Pressable>
+  return (
+    <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
+      <ScrollView
+        contentContainerStyle={[
+          styles.pageContainer,
+          desktop && styles.pageContainerDesktop,
+          !desktop && { paddingBottom: 76 + insets.bottom },
+        ]}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}>
+        {/* ══════════════ LEFT COLUMN: Queues + Calls/Phone ══════════════ */}
+        <View style={[styles.leftCol, desktop && styles.leftColDesktop]}>
+          {/* Voice Queues Header */}
+          <View style={styles.queueBlock}>
+            <Text style={styles.queueLabel}>
+              Voice Queues (Logged in: {joinedQueues.length})
+            </Text>
+            <View style={styles.queueRow}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Select voice queues"
+                onPress={() => setQueueMenuOpen((o) => !o)}
+                style={styles.queueChip}>
+                <Text numberOfLines={1} style={styles.queueChipText}>
+                  {activeQueueNames || (queues.length === 0 ? 'No queues configured' : 'Not logged into any queue')}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Manage queues"
+                onPress={() => setQueueMenuOpen((o) => !o)}
+                style={styles.hkButton}>
+                <Text style={styles.hkButtonText}>HK</Text>
+              </Pressable>
+            </View>
+
+            {queueMenuOpen && (
+              <View style={styles.queueDropdown}>
+                {queues.length === 0 ? (
+                  <Pressable
+                    onPress={() => {
+                      setQueueMenuOpen(false);
+                      setWorkspaceTab('Queues');
+                    }}
+                    style={styles.queueOption}>
+                    <Text style={[styles.queueOptionName, { color: GloColors.blue }]}>
+                      + Create your first queue
+                    </Text>
+                  </Pressable>
+                ) : (
+                  queues.map((queue) => (
+                    <Pressable
+                      key={queue.id}
+                      onPress={() => {
+                        void toggleQueue(queue.id);
+                      }}
+                      style={[styles.queueOption, queue.joined && styles.queueOptionActive]}>
+                      <Text style={styles.queueOptionName}>{queue.name}</Text>
+                      <Text style={styles.queueOptionCheck}>{queue.joined ? '✓' : ''}</Text>
+                    </Pressable>
+                  ))
+                )}
+              </View>
+            )}
+          </View>
+
+          {/* Calls / Phone Split Card */}
+          <View style={[styles.callsCard, desktop && styles.callsCardDesktop]}>
+            {/* Split Tabs */}
+            <View style={styles.phoneTabs}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setPhoneTab('Calls')}
+                style={[styles.phoneTab, phoneTab === 'Calls' && styles.phoneTabActive]}>
+                <Text style={[styles.phoneTabText, phoneTab === 'Calls' && styles.phoneTabTextActive]}>
+                  Calls ({liveCalls.length})
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setPhoneTab('Phone')}
+                style={[styles.phoneTab, phoneTab === 'Phone' && styles.phoneTabActive]}>
+                <Text style={[styles.phoneTabText, phoneTab === 'Phone' && styles.phoneTabTextActive]}>
+                  Phone
+                </Text>
+              </Pressable>
+            </View>
+
+            {phoneTab === 'Calls' ? (
+              <View style={styles.callsPane}>
+                {/* Name | Status pale-blue header matching Screenshot 2 */}
+                <View style={styles.callsHeaderRow}>
+                  <View style={[styles.callsHeaderCell, { flex: 1, borderRightWidth: 1, borderRightColor: '#C5DCF2' }]}>
+                    <Text style={styles.tableHeaderText}>Name</Text>
+                  </View>
+                  <View style={[styles.callsHeaderCell, { flex: 1 }]}>
+                    <Text style={styles.tableHeaderText}>Status</Text>
+                  </View>
+                </View>
+
+                {/* Active Live/Demo Calls Area */}
+                <View style={styles.activeCallsBox}>
+                  {liveCalls.length === 0 ? (
+                    <Text style={styles.emptySmallHint}> </Text>
+                  ) : (
+                    liveCalls.map((call) => (
+                      <Pressable
+                        key={call.id}
+                        onPress={() => {
+                          void switchCall(call);
+                          setPhoneTab('Phone');
+                        }}
+                        style={[
+                          styles.activeCallRow,
+                          call.id === activeCallId && styles.activeCallRowSelected,
+                        ]}>
+                        <Text numberOfLines={1} style={styles.activeCallRowName}>
+                          {call.destination}
+                        </Text>
+                        <Text style={styles.activeCallRowStatus}>
+                          {call.held ? 'On hold' : call.status}
+                        </Text>
+                      </Pressable>
+                    ))
+                  )}
+                </View>
+
+                {/* Large soft gray "No active calls" / Recent Call History panel */}
+                <View style={styles.callsLowerArea}>
+                  {liveCalls.length === 0 && callHistory.length === 0 ? (
+                    <View style={styles.noActiveCallsBox}>
+                      <Text style={styles.noActiveCallsText}>
+                        {callHistoryLoading ? 'Loading calls…' : 'No active calls'}
+                      </Text>
+                    </View>
+                  ) : liveCalls.length === 0 ? (
+                    <ScrollView style={styles.historyScroll} contentContainerStyle={styles.historyContent}>
+                      <Text style={styles.historyCenterLabel}>No active calls</Text>
+                      <View style={styles.historyDivider} />
+                      <Text style={styles.historySectionTitle}>
+                        Recent Calls ({callHistory.length})
+                      </Text>
+                      {callHistory.slice(0, 12).map((call) => {
+                        const target = call.direction === 'outbound' ? call.to : call.from;
+                        const status = call.status.replace('-', ' ');
+                        const time = new Date(call.startedAt).toLocaleTimeString([], {
+                          hour: 'numeric',
+                          minute: '2-digit',
+                        });
+                        return (
+                          <Pressable
+                            key={call.id}
+                            onPress={() => {
+                              setNumber(target);
+                              setPhoneTab('Phone');
+                            }}
+                            style={styles.historyRow}>
+                            <View style={{ flex: 1 }}>
+                              <Text numberOfLines={1} style={styles.historyNumber}>{target}</Text>
+                              <Text style={styles.historyMeta}>
+                                {call.direction === 'outbound' ? 'Outgoing' : 'Incoming'} · {status}
+                                {call.mode === 'demo' ? ' · Demo' : ''}
+                              </Text>
+                            </View>
+                            <View style={{ alignItems: 'flex-end' }}>
+                              <Text style={styles.historyTime}>{time}</Text>
+                              <Text style={styles.historyDuration}>
+                                {call.durationSeconds
+                                  ? `${Math.floor(call.durationSeconds / 60)}:${String(call.durationSeconds % 60).padStart(2, '0')}`
+                                  : '—'}
+                              </Text>
+                            </View>
+                          </Pressable>
+                        );
+                      })}
+                      {!!callHistoryError && <Text style={styles.callError}>{callHistoryError}</Text>}
+                    </ScrollView>
+                  ) : (
+                    <View style={styles.noActiveCallsBox}>
+                      <Pressable
+                        onPress={() => setPhoneTab('Phone')}
+                        style={styles.openControlsBtn}>
+                        <Text style={styles.openControlsBtnText}>Open Call Controls</Text>
+                      </Pressable>
+                    </View>
+                  )}
+                </View>
+              </View>
+            ) : (
+              /* Phone Dialpad Pane */
+              <View style={styles.dialpadPane}>
+                <View style={styles.phoneStatusRow}>
+                  <Animated.View
+                    style={[
+                      styles.statusDot,
+                      {
+                        backgroundColor: demoMode ? GloColors.online : GloColors.blue,
+                        transform: [{ scale: activeCall ? pulseAnim : 1 }],
+                      },
+                    ]}
+                  />
+                  <Text style={styles.phoneStatusText}>
+                    {activeCall
+                      ? `${activeCall.demo ? 'DEMO · ' : ''}${activeCall.status.toUpperCase()}`
+                      : demoMode
+                      ? 'DEMO MODE'
+                      : 'LIVE SOFTPHONE'}
+                  </Text>
+                  {activeCall && <Text style={styles.phoneStatusDest}>{activeCall.destination}</Text>}
+                </View>
+
+                {activeCall && !addingCall ? (
+                  <View style={styles.activeCallControlsBox}>
+                    <Text style={styles.activeCallBigStatus}>
+                      {activeCall.held
+                        ? 'On hold'
+                        : activeCall.demo && activeCall.status === 'ringing'
+                        ? `Ringing ${activeCall.demoRings ?? 1}/10`
+                        : activeCall.status === 'connected'
+                        ? activeCall.demo
+                          ? 'Demo connected'
+                          : 'Connected'
+                        : activeCall.status === 'ended'
+                        ? 'Call ended'
+                        : 'Calling…'}
+                    </Text>
+                    <Text style={styles.activeCallBigNumber}>{activeCall.destination}</Text>
+                    {activeCall.demo && (
+                      <Text style={styles.demoHint}>DEMO SIMULATION · NO PHONE NETWORK</Text>
+                    )}
+
+                    {liveCalls.length > 1 && (
+                      <View style={styles.callSwitcher}>
+                        {liveCalls.map((call) => (
+                          <Pressable
+                            key={call.id}
+                            onPress={() => {
+                              void switchCall(call);
+                            }}
+                            style={[
+                              styles.callChip,
+                              call.id === activeCall.id && styles.callChipActive,
+                            ]}>
+                            <Text
+                              style={[
+                                styles.callChipText,
+                                call.id === activeCall.id && styles.callChipTextActive,
+                              ]}>
+                              {call.held ? 'Held · ' : ''}
+                              {call.destination}
+                            </Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                    )}
+
+                    <View style={styles.controlGrid}>
+                      <Pressable
+                        disabled={!callControlsReady}
+                        onPress={() => {
+                          void toggleMute(activeCall);
+                        }}
+                        style={[
+                          styles.controlBtn,
+                          activeCall.muted && styles.controlBtnActive,
+                          !callControlsReady && styles.disabledBtn,
+                        ]}>
+                        <Text style={styles.controlGlyph}>{activeCall.muted ? '×' : '●'}</Text>
+                        <Text style={styles.controlText}>{activeCall.muted ? 'Unmute' : 'Mute'}</Text>
+                      </Pressable>
+                      <Pressable
+                        disabled={!callControlsReady}
+                        onPress={() => {
+                          void toggleHold(activeCall);
+                        }}
+                        style={[
+                          styles.controlBtn,
+                          activeCall.held && styles.controlBtnActive,
+                          !callControlsReady && styles.disabledBtn,
+                        ]}>
+                        <Text style={styles.controlGlyph}>{activeCall.held ? '▶' : 'Ⅱ'}</Text>
+                        <Text style={styles.controlText}>{activeCall.held ? 'Resume' : 'Hold'}</Text>
+                      </Pressable>
+                      <Pressable
+                        disabled={!callControlsReady}
+                        onPress={() => {
+                          void selectAudioRoute(
+                            activeCall,
+                            activeCall.route === 'speaker' ? 'earpiece' : 'speaker'
+                          );
+                        }}
+                        style={[
+                          styles.controlBtn,
+                          activeCall.route === 'speaker' && styles.controlBtnActive,
+                          !callControlsReady && styles.disabledBtn,
+                        ]}>
+                        <Text style={styles.controlGlyph}>◖))</Text>
+                        <Text style={styles.controlText}>Speaker</Text>
+                      </Pressable>
+                      <Pressable
+                        disabled={!callControlsReady}
+                        onPress={() => {
+                          setTransferNumber('');
+                          setShowTransferModal(true);
+                          setCallError('');
+                        }}
+                        style={[
+                          styles.controlBtn,
+                          showTransferModal && styles.controlBtnActive,
+                          !callControlsReady && styles.disabledBtn,
+                        ]}>
+                        <Text style={styles.controlGlyph}>⇄</Text>
+                        <Text style={styles.controlText}>Transfer</Text>
+                      </Pressable>
+                      <Pressable
+                        disabled={!callControlsReady}
+                        onPress={() => {
+                          setNumber('');
+                          setAddingCall(true);
+                          setCallError('');
+                        }}
+                        style={[styles.controlBtn, !callControlsReady && styles.disabledBtn]}>
+                        <Text style={styles.controlGlyph}>＋</Text>
+                        <Text style={styles.controlText}>Add call</Text>
+                      </Pressable>
+                      <Pressable
+                        disabled={!activeCall.demo && !activeCall.session}
+                        onPress={() => {
+                          void endCall(activeCall);
+                        }}
+                        style={[
+                          styles.controlBtn,
+                          styles.endCallBtn,
+                          !activeCall.demo && !activeCall.session && styles.disabledBtn,
+                        ]}>
+                        <Text style={[styles.controlGlyph, { color: '#FFFFFF' }]}>☎</Text>
+                        <Text style={[styles.controlText, { color: '#FFFFFF' }]}>End</Text>
+                      </Pressable>
+                    </View>
+
+                    {showTransferModal && (
+                      <View style={styles.transferModal}>
+                        <Text style={styles.transferTitle}>Transfer Call</Text>
+                        <TextInput
+                          value={transferNumber}
+                          onChangeText={setTransferNumber}
+                          placeholder="+27 or extension"
+                          placeholderTextColor="#B0B8C0"
+                          keyboardType="phone-pad"
+                          style={styles.transferInput}
+                          autoFocus
+                        />
+                        <View style={styles.transferActions}>
+                          <Pressable
+                            onPress={() => {
+                              setShowTransferModal(false);
+                              setTransferNumber('');
+                            }}
+                            style={styles.transferCancel}>
+                            <Text style={styles.transferCancelText}>Cancel</Text>
+                          </Pressable>
+                          <Pressable
+                            disabled={!transferNumber.trim() || transferring}
+                            onPress={() => {
+                              void executeTransfer(activeCall, transferNumber);
+                            }}
+                            style={[
+                              styles.transferConfirm,
+                              (!transferNumber.trim() || transferring) && styles.disabledBtn,
+                            ]}>
+                            <Text style={styles.transferConfirmText}>
+                              {transferring ? 'Sending…' : 'Transfer'}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    )}
+                  </View>
+                ) : (
+                  <View style={styles.dialerBody}>
+                    {addingCall && activeCall && (
+                      <View style={styles.addCallBanner}>
+                        <Text style={styles.addCallBannerText}>Current call will be held.</Text>
+                        <Pressable
+                          onPress={() => {
+                            setAddingCall(false);
+                            setNumber('');
+                          }}>
+                          <Text style={styles.cancelAddCall}>Cancel</Text>
+                        </Pressable>
+                      </View>
+                    )}
+                    <View style={styles.numberEntry}>
+                      <TextInput
+                        accessibilityLabel="Phone number"
+                        value={number}
+                        onChangeText={setNumber}
+                        placeholder="Enter number to dial"
+                        placeholderTextColor="#ADB6BE"
+                        keyboardType="phone-pad"
+                        style={[styles.numberInput, Platform.OS === 'web' && ({ outlineStyle: 'none' } as never)]}
+                        textAlign="center"
+                      />
+                      {number.length > 0 && (
+                        <Pressable onPress={() => setNumber((v) => v.slice(0, -1))}>
+                          <Text style={styles.deleteGlyph}>⌫</Text>
+                        </Pressable>
+                      )}
+                    </View>
+
+                    <View style={styles.keypad}>
+                      {digits.map(([digit, letters]) => (
+                        <Pressable
+                          key={digit}
+                          accessibilityLabel={`Dial ${digit}`}
+                          onPress={() => pressDigit(digit)}
+                          style={({ pressed }) => [styles.digitKey, pressed && styles.digitKeyPressed]}>
+                          <Text style={styles.digitText}>{digit}</Text>
+                          {letters ? <Text style={styles.digitLetters}>{letters}</Text> : null}
+                        </Pressable>
+                      ))}
+                    </View>
+
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={!number.trim() || dialing}
+                      onPress={() => {
+                        void startCall();
+                      }}
+                      style={[
+                        styles.callButton,
+                        (!number.trim() || dialing) && styles.disabledBtn,
+                      ]}>
+                      <GloIcon name="phoneHandset" size={24} color="#FFFFFF" filled />
+                    </Pressable>
+                  </View>
+                )}
+
+                {!!callError && <Text style={styles.callError}>{callError}</Text>}
+
+                <View style={styles.phoneFooter}>
+                  <Pressable onPress={() => setNumber('')} style={styles.footerBtn}>
+                    <Text style={styles.footerText}>CLEAR</Text>
+                  </Pressable>
+                  <Pressable onPress={() => setDoNotDisturb((v) => !v)} style={styles.footerBtn}>
+                    <Text style={[styles.footerText, doNotDisturb && styles.footerTextActive]}>
+                      {doNotDisturb ? 'DND ON' : 'DND'}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    disabled={liveCalls.length > 0}
+                    onPress={() => setDemoMode((v) => !v)}
+                    style={styles.footerBtn}>
+                    <Text style={[styles.footerText, demoMode && styles.footerTextActive]}>
+                      {demoMode ? 'DEMO MODE' : 'LIVE CALLS'}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            )}
           </View>
         </View>
-      </Animated.ScrollView>
+
+        {/* ══════════════ RIGHT COLUMN: Pill Tabs + Table Card ══════════════ */}
+        <View style={[styles.rightCol, desktop && styles.rightColDesktop]}>
+          <View style={styles.pillTabs}>
+            {(['CRM', 'Queues', 'Agents'] as WorkspaceTab[]).map((tab) => {
+              const active = workspaceTab === tab;
+              const label =
+                tab === 'Queues'
+                  ? `Queues (${queues.length})`
+                  : tab === 'Agents'
+                  ? `Agents (${onlineAgentsCount})`
+                  : 'CRM';
+              return (
+                <Pressable
+                  key={tab}
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setWorkspaceTab(tab);
+                    setTableSearch('');
+                  }}
+                  style={[styles.pillTab, active && styles.pillTabActive]}>
+                  <Text style={[styles.pillTabText, active && styles.pillTabTextActive]}>
+                    {label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {renderRightContent()}
+        </View>
+      </ScrollView>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: '#F6F7F8' },
-  header: { height: 56, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 18, backgroundColor: '#FFFFFF', borderBottomWidth: 1, borderBottomColor: border, gap: 10, shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowRadius: 4, elevation: 3 },
-  brandIcon: { width: 30, height: 30, borderRadius: 6, backgroundColor: blue, alignItems: 'center', justifyContent: 'center' },
-  brandIconText: { color: '#FFFFFF', fontSize: 16, fontWeight: '700' },
-  headerTitle: { color: dark, flex: 1, fontSize: 15, fontWeight: '600' },
-  currentUser: { maxWidth: 90, color: muted, fontSize: 11 },
-  agentBadge: { width: 34, height: 34, alignItems: 'center', justifyContent: 'center', backgroundColor: '#F4F5F6', borderRadius: 5 },
-  agentInitials: { color: dark, fontSize: 12, fontWeight: '600' },
-  signOutButton: { minHeight: 36, justifyContent: 'center', paddingHorizontal: 6 },
-  signOutText: { color: blue, fontSize: 11, fontWeight: '600' },
-  content: { padding: 14, gap: 12, paddingBottom: 22 },
-  compactContent: { padding: 10, gap: 8 },
-  queueHeader: { zIndex: 2 },
-  queueHeadingRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 6 },
-  queueHeading: { color: blue, fontSize: 13, fontWeight: '500' },
-  loggedIn: { color: blue, fontSize: 12 },
-  queueSelect: { minHeight: 40, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: border, borderRadius: 4 },
-  compactQueueSelect: { minHeight: 34 },
-  queueName: { flex: 1, color: '#505D66', fontSize: 12 },
-  chevron: { color: muted, fontSize: 17, paddingLeft: 8 },
-  queueOption: { height: 40, marginTop: 1, paddingHorizontal: 10, flexDirection: 'row', alignItems: 'center', backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: border },
-  checkmark: { color: blue, fontSize: 15 },
-  workspaceTabs: { flexDirection: 'row', gap: 4 },
-  compactWorkspaceTabs: { gap: 3 },
-  workspaceTab: { minHeight: 38, flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: blue, borderRadius: 20 },
-  compactWorkspaceTab: { minHeight: 32 },
-  workspaceTabActive: { backgroundColor: blue },
-  workspaceTabText: { color: blue, fontSize: 12 },
-  workspaceTabTextActive: { color: '#FFFFFF' },
-  workspacePanel: { minHeight: 112, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: border, borderRadius: 8, overflow: 'hidden' },
-  compactWorkspacePanel: { minHeight: 72 },
-  emptyCrm: { flex: 1, minHeight: 110, alignItems: 'center', justifyContent: 'center', backgroundColor: '#F7F7F7' },
-  emptyCrmText: { color: '#727F88', fontSize: 14 },
-  agentsScroll: { flex: 1 },
-  agentsScrollContent: { paddingHorizontal: 18, paddingVertical: 14, gap: 6, paddingBottom: 28 },
-  infoContent: { flex: 1, justifyContent: 'center', paddingHorizontal: 18, gap: 6 },
-  infoTitle: { color: dark, fontSize: 14, fontWeight: '600' },
-  infoLine: { color: '#52616A', fontSize: 12 },
-  infoMeta: { color: muted, fontSize: 11 },
-  callHistoryList: { maxHeight: 340 },
-  callHistoryContent: { paddingHorizontal: 13, paddingVertical: 5 },
-  callHistoryHint: { color: muted, fontSize: 12, textAlign: 'center', paddingVertical: 28 },
-  callHistoryRow: { minHeight: 66, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: '#EDF0F2' },
-  callHistoryMain: { flex: 1, gap: 4 },
-  callHistoryNumber: { color: dark, fontSize: 14, fontWeight: '600' },
-  callHistoryMeta: { color: muted, fontSize: 10, textTransform: 'capitalize' },
-  callHistoryDetails: { alignItems: 'flex-end', gap: 4 },
-  callHistoryTime: { color: muted, fontSize: 10 },
-  callHistoryDuration: { color: dark, fontSize: 11, fontWeight: '600' },
-  callHistoryError: { color: '#B42318', fontSize: 11, paddingVertical: 8 },
-  phonePanel: { backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: border, borderRadius: 8, overflow: 'hidden' },
-  compactPhonePanel: { width: '100%' },
-  phoneTabs: { height: 38, flexDirection: 'row', borderBottomWidth: 1, borderBottomColor: border },
-  compactPhoneTabs: { height: 32 },
-  phoneTab: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  phoneTabActive: { backgroundColor: blue },
-  phoneTabText: { color: '#48565E', fontSize: 12 },
-  phoneTabTextActive: { color: '#FFFFFF', fontSize: 12 },
-  phoneTools: { height: 34, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, gap: 7 },
-  compactPhoneTools: { height: 25 },
-  onlineDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#2D9D65' },
-  softphoneOnline: { backgroundColor: '#2D9D65' },
-  softphoneOffline: { backgroundColor: '#A8B0B5' },
-  phoneReadyText: { color: muted, fontSize: 9, fontWeight: '700' },
-  callTimerLabel: { color: dark, fontSize: 10, marginLeft: 'auto' },
-  numberEntry: { minHeight: 54, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginHorizontal: 14 },
-  numberInput: { flex: 1, color: dark, fontSize: 14, paddingVertical: 8 },
-  compactNumberInput: { paddingVertical: 4 },
-  deleteGlyph: { color: muted, fontSize: 19, paddingHorizontal: 8 },
-  keypad: { width: 216, alignSelf: 'center', flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', rowGap: 8, columnGap: 10, marginTop: 2 },
-  compactKeypad: { width: 196, rowGap: 5, columnGap: 8 },
-  digitKey: { width: 62, height: 51, borderRadius: 28, borderWidth: 1, borderColor: '#D5DADD', alignItems: 'center', justifyContent: 'center', backgroundColor: '#FFFFFF' },
-  compactDigitKey: { width: 56, height: 43, borderRadius: 24 },
-  digitKeyPressed: { backgroundColor: '#EFF8FC' },
-  digitText: { color: blue, fontSize: 16, lineHeight: 19 },
-  digitLetters: { color: '#89939A', fontSize: 7, lineHeight: 9 },
-  callButton: { width: 54, height: 54, borderRadius: 27, alignItems: 'center', justifyContent: 'center', alignSelf: 'center', marginTop: 15, marginBottom: 13, backgroundColor: '#56B52B' },
-  compactCallButton: { width: 46, height: 46, borderRadius: 23, marginTop: 8, marginBottom: 8 },
-  callGlyph: { color: '#FFFFFF', fontSize: 27, lineHeight: 32, transform: [{ rotate: '-35deg' }] },
-  phoneFooter: { minHeight: 34, borderTopWidth: 1, borderTopColor: '#F0F1F2', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 11 },
-  compactPhoneFooter: { minHeight: 28 },
-  footerButton: { minHeight: 32, justifyContent: 'center', paddingHorizontal: 5 },
-  footerText: { color: '#747F86', fontSize: 8 },
-  footerTextActive: { color: blue },
-  activeCall: { minHeight: 250, alignItems: 'center', justifyContent: 'center', gap: 10, paddingHorizontal: 16, paddingVertical: 16 },
-  activeCallStatus: { color: muted, fontSize: 13 },
-  demoHint: { color: '#A0AAB1', fontSize: 9, fontWeight: '700' },
-  activeCallNumber: { color: dark, fontSize: 22, fontWeight: '600' },
-  callSwitcher: { flexDirection: 'row', justifyContent: 'center', flexWrap: 'wrap', gap: 6 },
-  callChip: { minHeight: 30, justifyContent: 'center', paddingHorizontal: 10, borderWidth: 1, borderColor: border, borderRadius: 16 },
-  callChipActive: { backgroundColor: '#E8F5FB', borderColor: blue },
-  callChipText: { color: muted, fontSize: 10 },
-  callChipTextActive: { color: blue, fontWeight: '600' },
-  callControls: { width: '100%', maxWidth: 330, flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8 },
-  callControl: { width: '30%', minWidth: 88, minHeight: 62, alignItems: 'center', justifyContent: 'center', gap: 4, borderWidth: 1, borderColor: border, borderRadius: 8, backgroundColor: '#F8FAFB' },
-  disabledCallControl: { opacity: 0.45 },
-  callControlActive: { backgroundColor: '#E5F4FB', borderColor: blue },
-  endCallControl: { backgroundColor: '#D9514B', borderColor: '#D9514B' },
-  callControlGlyph: { color: dark, fontSize: 17, lineHeight: 20, fontWeight: '700' },
-  callControlText: { color: dark, fontSize: 10, fontWeight: '600' },
-  webHoldHint: { maxWidth: 300, color: muted, fontSize: 10, textAlign: 'center' },
-  addCallBanner: { minHeight: 36, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 12, marginHorizontal: 10, marginTop: 8, borderRadius: 5, backgroundColor: '#FFF8E8' },
-  addCallBannerText: { flex: 1, color: '#795B19', fontSize: 10 },
-  cancelAddCall: { color: blue, fontSize: 11, fontWeight: '600', paddingHorizontal: 8 },
-  callButtonDisabled: { opacity: 0.45 },
-  callError: { color: '#B42318', fontSize: 11, textAlign: 'center', paddingHorizontal: 10, paddingVertical: 6 },
-  transferModal: { width: '100%', maxWidth: 330, backgroundColor: '#FFFFFF', borderRadius: 10, borderWidth: 1, borderColor: border, padding: 16, marginTop: 8, gap: 10 },
-  transferModalTitle: { color: dark, fontSize: 15, fontWeight: '700', textAlign: 'center' },
-  transferModalHint: { color: muted, fontSize: 11, textAlign: 'center' },
-  transferInputRow: { flexDirection: 'row', alignItems: 'center', borderWidth: 1, borderColor: border, borderRadius: 6, paddingHorizontal: 10, backgroundColor: '#F8FAFB' },
-  transferInput: { flex: 1, height: 42, fontSize: 15, color: dark, outlineStyle: 'none' } as never,
-  transferActions: { flexDirection: 'row', gap: 8, justifyContent: 'flex-end', marginTop: 4 },
-  transferCancelBtn: { minHeight: 36, justifyContent: 'center', paddingHorizontal: 14, borderWidth: 1, borderColor: border, borderRadius: 6 },
-  transferCancelText: { color: muted, fontSize: 12, fontWeight: '600' },
-  transferConfirmBtn: { minHeight: 36, justifyContent: 'center', paddingHorizontal: 16, borderRadius: 6, backgroundColor: blue },
-  transferConfirmText: { color: '#FFFFFF', fontSize: 12, fontWeight: '700' },
-  // ── CRM Analytics ──────────────────────────────────────────────────────────
-  crmScroll: { flex: 1 },
-  crmContent: { padding: 12, gap: 8, paddingBottom: 20 },
-  crmHeaderRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 },
-  crmTitle: { color: dark, fontSize: 15, fontWeight: '700' },
-  crmRefreshing: { color: muted, fontSize: 10 },
-  crmError: { color: '#B42318', fontSize: 11, padding: 6, backgroundColor: '#FEF2F2', borderRadius: 5 },
-  crmSectionLabel: { color: blue, fontSize: 12, fontWeight: '700', marginTop: 8, marginBottom: 4 },
-  crmStatRow: { flexDirection: 'row', gap: 7, flexWrap: 'wrap' },
-  crmStatCard: { flex: 1, minWidth: 80, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: border, borderRadius: 8, padding: 10, alignItems: 'center', gap: 3 },
-  crmStatValue: { color: blue, fontSize: 20, fontWeight: '800' },
-  crmStatLabel: { color: muted, fontSize: 9, fontWeight: '600', textAlign: 'center' },
-  crmBarChart: { flexDirection: 'row', alignItems: 'flex-end', height: 90, gap: 4, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: border, borderRadius: 8, padding: 10, paddingBottom: 24 },
-  crmBarCol: { flex: 1, alignItems: 'center', height: '100%', justifyContent: 'flex-end' },
-  crmBarCount: { color: muted, fontSize: 8, marginBottom: 2 },
-  crmBarTrack: { width: '70%', flex: 1, backgroundColor: '#F0F4F7', borderRadius: 3, overflow: 'hidden', justifyContent: 'flex-end' },
-  crmBarFill: { width: '100%', backgroundColor: blue, borderRadius: 3 },
-  crmBarLabel: { color: muted, fontSize: 8, fontWeight: '600', position: 'absolute', bottom: 0 },
-  crmTopNumRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 7, borderBottomWidth: 1, borderBottomColor: '#F0F1F2' },
-  crmTopNumRank: { color: muted, fontSize: 11, fontWeight: '700', width: 22 },
-  crmTopNumVal: { flex: 1, color: dark, fontSize: 12, fontWeight: '600' },
-  crmTopNumBadge: { backgroundColor: '#EEF7FC', borderRadius: 10, paddingHorizontal: 8, paddingVertical: 2 },
-  crmTopNumBadgeText: { color: blue, fontSize: 10, fontWeight: '700' },
-  crmFootnote: { color: '#B0B8BE', fontSize: 9, textAlign: 'center', marginTop: 10 },
+  safeArea: {
+    flex: 1,
+    backgroundColor: GloColors.white,
+  },
+  pageContainer: {
+    flexGrow: 1,
+    padding: 14,
+    gap: 16,
+    backgroundColor: GloColors.white,
+  },
+  pageContainerDesktop: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    padding: 20,
+    gap: 18,
+    minHeight: '100%' as never,
+  },
+
+  /* ── Left Column ── */
+  leftCol: {
+    gap: 14,
+  },
+  leftColDesktop: {
+    width: 380,
+    flexShrink: 0,
+  },
+  queueBlock: {
+    gap: 8,
+    position: 'relative',
+    zIndex: 25,
+  },
+  queueLabel: {
+    color: GloColors.blue,
+    fontSize: 13.5,
+    fontWeight: '500',
+  },
+  queueRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  queueChip: {
+    flex: 1,
+    minHeight: 40,
+    backgroundColor: '#F3F4F6',
+    borderRadius: 4,
+    paddingHorizontal: 12,
+    justifyContent: 'center',
+  },
+  queueChipText: {
+    color: '#2B343B',
+    fontSize: 13,
+  },
+  hkButton: {
+    width: 44,
+    height: 40,
+    borderRadius: 4,
+    backgroundColor: '#F3F4F6',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  hkButtonText: {
+    color: '#2B343B',
+    fontSize: 13,
+    fontWeight: '500',
+  },
+  queueDropdown: {
+    position: 'absolute',
+    top: 72,
+    left: 0,
+    right: 0,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: GloColors.border,
+    borderRadius: 6,
+    paddingVertical: 4,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.12,
+    shadowRadius: 8,
+    elevation: 6,
+    zIndex: 40,
+  },
+  queueOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  queueOptionActive: {
+    backgroundColor: GloColors.bluePale,
+  },
+  queueOptionName: {
+    color: GloColors.text,
+    fontSize: 13,
+  },
+  queueOptionCheck: {
+    color: GloColors.blue,
+    fontWeight: '700',
+  },
+
+  /* ── Calls / Phone Card ── */
+  callsCard: {
+    borderWidth: 1,
+    borderColor: GloColors.border,
+    borderRadius: 8,
+    backgroundColor: '#FFFFFF',
+    overflow: 'hidden',
+    minHeight: 420,
+  },
+  callsCardDesktop: {
+    flex: 1,
+    minHeight: 540,
+  },
+  phoneTabs: {
+    height: 36,
+    flexDirection: 'row',
+    borderBottomWidth: 1,
+    borderBottomColor: GloColors.border,
+  },
+  phoneTab: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#FFFFFF',
+  },
+  phoneTabActive: {
+    backgroundColor: GloColors.blue,
+  },
+  phoneTabText: {
+    color: '#2B343B',
+    fontSize: 13,
+    fontWeight: '500',
+  },
+  phoneTabTextActive: {
+    color: '#FFFFFF',
+    fontWeight: '600',
+  },
+  callsPane: {
+    flex: 1,
+    flexDirection: 'column',
+  },
+  callsHeaderRow: {
+    height: 34,
+    flexDirection: 'row',
+    backgroundColor: GloColors.blueSoft,
+    borderBottomWidth: 1,
+    borderBottomColor: '#C5DCF2',
+  },
+  callsHeaderCell: {
+    paddingHorizontal: 12,
+    justifyContent: 'center',
+  },
+  activeCallsBox: {
+    minHeight: 118,
+    backgroundColor: '#FFFFFF',
+    borderBottomWidth: 1,
+    borderBottomColor: GloColors.border,
+  },
+  emptySmallHint: {
+    height: 20,
+  },
+  activeCallRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#EEF2F5',
+  },
+  activeCallRowSelected: {
+    backgroundColor: GloColors.bluePale,
+  },
+  activeCallRowName: {
+    flex: 1,
+    color: GloColors.text,
+    fontSize: 13,
+    fontWeight: '500',
+  },
+  activeCallRowStatus: {
+    color: GloColors.blue,
+    fontSize: 12,
+    textTransform: 'capitalize',
+  },
+  callsLowerArea: {
+    flex: 1,
+    backgroundColor: '#F3F4F5',
+  },
+  noActiveCallsBox: {
+    flex: 1,
+    minHeight: 220,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  noActiveCallsText: {
+    color: '#6E7780',
+    fontSize: 15,
+    fontWeight: '400',
+  },
+  openControlsBtn: {
+    backgroundColor: GloColors.blue,
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    borderRadius: 6,
+  },
+  openControlsBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  historyScroll: {
+    flex: 1,
+  },
+  historyContent: {
+    padding: 12,
+    gap: 6,
+  },
+  historyCenterLabel: {
+    textAlign: 'center',
+    color: '#6E7780',
+    fontSize: 14,
+    paddingVertical: 16,
+  },
+  historyDivider: {
+    height: 1,
+    backgroundColor: '#DFE4E8',
+    marginBottom: 6,
+  },
+  historySectionTitle: {
+    color: GloColors.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+    marginBottom: 2,
+  },
+  historyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#FFFFFF',
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 4,
+    borderWidth: 1,
+    borderColor: '#E4E9EE',
+  },
+  historyNumber: {
+    color: GloColors.text,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  historyMeta: {
+    color: GloColors.textSecondary,
+    fontSize: 10.5,
+    textTransform: 'capitalize',
+    marginTop: 2,
+  },
+  historyTime: {
+    color: GloColors.textSecondary,
+    fontSize: 10.5,
+  },
+  historyDuration: {
+    color: GloColors.text,
+    fontSize: 11,
+    fontWeight: '600',
+    marginTop: 2,
+  },
+
+  /* ── Dialpad Pane ── */
+  dialpadPane: {
+    flex: 1,
+    justifyContent: 'space-between',
+    backgroundColor: '#FFFFFF',
+  },
+  phoneStatusRow: {
+    height: 32,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    gap: 7,
+    backgroundColor: GloColors.blueSoft,
+    borderBottomWidth: 1,
+    borderBottomColor: '#C5DCF2',
+  },
+  phoneStatusText: {
+    color: GloColors.text,
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  phoneStatusDest: {
+    marginLeft: 'auto',
+    color: GloColors.blueDark,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  dialerBody: {
+    flex: 1,
+    justifyContent: 'center',
+    paddingVertical: 14,
+  },
+  addCallBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginHorizontal: 14,
+    marginBottom: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    backgroundColor: '#FFF7E6',
+    borderRadius: 4,
+    borderWidth: 1,
+    borderColor: '#F5DCA3',
+  },
+  addCallBannerText: {
+    color: '#7A5910',
+    fontSize: 11,
+  },
+  cancelAddCall: {
+    color: GloColors.blue,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  numberEntry: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginHorizontal: 16,
+    marginBottom: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: GloColors.border,
+    paddingBottom: 6,
+  },
+  numberInput: {
+    flex: 1,
+    color: GloColors.text,
+    fontSize: 18,
+    fontWeight: '500',
+    paddingVertical: 6,
+  },
+  deleteGlyph: {
+    color: GloColors.textSecondary,
+    fontSize: 18,
+    paddingHorizontal: 8,
+  },
+  keypad: {
+    width: 224,
+    alignSelf: 'center',
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    rowGap: 10,
+    columnGap: 12,
+  },
+  digitKey: {
+    width: 64,
+    height: 50,
+    borderRadius: 25,
+    borderWidth: 1,
+    borderColor: '#D2DAE1',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#FFFFFF',
+  },
+  digitKeyPressed: {
+    backgroundColor: GloColors.blueSoft,
+    borderColor: GloColors.blue,
+  },
+  digitText: {
+    color: GloColors.blue,
+    fontSize: 18,
+    fontWeight: '500',
+    lineHeight: 20,
+  },
+  digitLetters: {
+    color: GloColors.textMuted,
+    fontSize: 7.5,
+    fontWeight: '600',
+  },
+  callButton: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: GloColors.online,
+    alignItems: 'center',
+    justifyContent: 'center',
+    alignSelf: 'center',
+    marginTop: 18,
+  },
+  disabledBtn: {
+    opacity: 0.45,
+  },
+  activeCallControlsBox: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 16,
+    gap: 10,
+  },
+  activeCallBigStatus: {
+    color: GloColors.textSecondary,
+    fontSize: 13,
+    fontWeight: '500',
+  },
+  activeCallBigNumber: {
+    color: GloColors.text,
+    fontSize: 22,
+    fontWeight: '600',
+  },
+  demoHint: {
+    color: GloColors.textMuted,
+    fontSize: 9.5,
+    fontWeight: '700',
+  },
+  callSwitcher: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  callChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: GloColors.border,
+  },
+  callChipActive: {
+    backgroundColor: GloColors.blueSoft,
+    borderColor: GloColors.blue,
+  },
+  callChipText: {
+    color: GloColors.textSecondary,
+    fontSize: 11,
+  },
+  callChipTextActive: {
+    color: GloColors.blueDark,
+    fontWeight: '600',
+  },
+  controlGrid: {
+    width: '100%',
+    maxWidth: 310,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: 8,
+    marginTop: 4,
+  },
+  controlBtn: {
+    width: '30%',
+    minWidth: 82,
+    minHeight: 58,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: GloColors.border,
+    backgroundColor: GloColors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+  },
+  controlBtnActive: {
+    backgroundColor: GloColors.blueSoft,
+    borderColor: GloColors.blue,
+  },
+  endCallBtn: {
+    backgroundColor: GloColors.danger,
+    borderColor: GloColors.danger,
+  },
+  controlGlyph: {
+    color: GloColors.text,
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  controlText: {
+    color: GloColors.text,
+    fontSize: 10.5,
+    fontWeight: '600',
+  },
+  transferModal: {
+    width: '100%',
+    maxWidth: 310,
+    padding: 12,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: GloColors.border,
+    backgroundColor: '#FFFFFF',
+    gap: 8,
+    marginTop: 4,
+  },
+  transferTitle: {
+    color: GloColors.text,
+    fontSize: 13,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  transferInput: {
+    height: 38,
+    borderWidth: 1,
+    borderColor: GloColors.border,
+    borderRadius: 4,
+    paddingHorizontal: 10,
+    color: GloColors.text,
+    fontSize: 13,
+  },
+  transferActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 8,
+  },
+  transferCancel: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 4,
+    borderWidth: 1,
+    borderColor: GloColors.border,
+  },
+  transferCancelText: {
+    color: GloColors.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  transferConfirm: {
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 4,
+    backgroundColor: GloColors.blue,
+  },
+  transferConfirmText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  callError: {
+    color: '#B42318',
+    fontSize: 11,
+    textAlign: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  phoneFooter: {
+    height: 36,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    borderTopWidth: 1,
+    borderTopColor: GloColors.borderLight,
+    backgroundColor: GloColors.surface,
+  },
+  footerBtn: {
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+  },
+  footerText: {
+    color: GloColors.textSecondary,
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  footerTextActive: {
+    color: GloColors.blue,
+  },
+
+  /* ── Right Column ── */
+  rightCol: {
+    flex: 1,
+    gap: 10,
+  },
+  rightColDesktop: {
+    minWidth: 0,
+  },
+  pillTabs: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  pillTab: {
+    minWidth: 108,
+    height: 36,
+    paddingHorizontal: 18,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: GloColors.blue,
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pillTabActive: {
+    backgroundColor: GloColors.blue,
+  },
+  pillTabText: {
+    color: GloColors.blue,
+    fontSize: 13.5,
+    fontWeight: '500',
+  },
+  pillTabTextActive: {
+    color: '#FFFFFF',
+    fontWeight: '600',
+  },
+
+  /* ── Table Card ── */
+  tableCard: {
+    flex: 1,
+    minHeight: 480,
+    borderWidth: 1,
+    borderColor: GloColors.border,
+    borderRadius: 8,
+    backgroundColor: '#FFFFFF',
+    overflow: 'hidden',
+  },
+  tableSearchRow: {
+    height: 38,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    gap: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: '#E5EBF0',
+    backgroundColor: '#FFFFFF',
+  },
+  tableSearchInput: {
+    flex: 1,
+    height: 32,
+    color: GloColors.text,
+    fontSize: 13,
+  },
+  tableHeaderRow: {
+    height: 36,
+    flexDirection: 'row',
+    backgroundColor: GloColors.blueSoft,
+    borderBottomWidth: 1,
+    borderBottomColor: '#C5DCF2',
+  },
+  tableHeaderCell: {
+    paddingHorizontal: 12,
+    justifyContent: 'center',
+    borderRightWidth: 1,
+    borderRightColor: '#C5DCF2',
+  },
+  tableHeaderText: {
+    color: '#2B343B',
+    fontSize: 13,
+    fontWeight: '500',
+  },
+  sortArrow: {
+    color: '#5A6772',
+    fontSize: 12,
+    marginTop: 2,
+  },
+  tableScroll: {
+    flex: 1,
+  },
+  tableScrollContent: {
+    flexGrow: 1,
+  },
+  tableRow: {
+    height: 36,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FFFFFF',
+    ...(Platform.OS === 'web' ? ({ userSelect: 'none' } as never) : {}),
+  },
+  tableRowZebra: {
+    backgroundColor: GloColors.zebraRow,
+  },
+  tableRowHover: {
+    backgroundColor: GloColors.bluePale,
+  },
+  tableFillerRow: {
+    height: 36,
+    backgroundColor: '#FFFFFF',
+  },
+  tableCell: {
+    paddingHorizontal: 12,
+    justifyContent: 'center',
+    minWidth: 0,
+  },
+  tableCellText: {
+    color: '#2B343B',
+    fontSize: 13,
+  },
+  addQueueBar: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    backgroundColor: '#F8FBFD',
+    borderBottomWidth: 1,
+    borderBottomColor: '#E5EBF0',
+  },
+  addQueueInput: {
+    flex: 1,
+    minWidth: 200,
+    height: 32,
+    borderWidth: 1,
+    borderColor: GloColors.border,
+    borderRadius: 4,
+    paddingHorizontal: 10,
+    backgroundColor: '#FFFFFF',
+    color: GloColors.text,
+    fontSize: 12.5,
+  },
+  strategyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  strategyChip: {
+    height: 28,
+    paddingHorizontal: 9,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: GloColors.border,
+    backgroundColor: '#FFFFFF',
+    justifyContent: 'center',
+  },
+  strategyChipActive: {
+    borderColor: GloColors.blue,
+    backgroundColor: GloColors.blueSoft,
+  },
+  strategyChipText: {
+    color: GloColors.textSecondary,
+    fontSize: 11,
+    fontWeight: '500',
+  },
+  strategyChipTextActive: {
+    color: GloColors.blueDark,
+    fontWeight: '600',
+  },
+  addQueueBtn: {
+    height: 32,
+    paddingHorizontal: 14,
+    borderRadius: 4,
+    backgroundColor: GloColors.blue,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  addQueueBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  queueErrorText: {
+    color: '#B42318',
+    fontSize: 11.5,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    backgroundColor: '#FEF2F2',
+    borderBottomWidth: 1,
+    borderBottomColor: '#FECACA',
+  },
+  deleteQueueBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  deleteQueueBtnText: {
+    color: GloColors.textMuted,
+    fontSize: 16,
+    fontWeight: '700',
+    lineHeight: 18,
+  },
+  statusDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    flexShrink: 0,
+  },
+  tableEmptyText: {
+    color: GloColors.textSecondary,
+    fontSize: 13,
+    textAlign: 'center',
+    paddingVertical: 26,
+  },
+
+  /* ── Shifts Section ── */
+  shiftsSection: {
+    marginTop: 14,
+    borderTopWidth: 1,
+    borderTopColor: GloColors.border,
+    padding: 14,
+    gap: 8,
+    backgroundColor: '#FAFBFD',
+  },
+  shiftsTitle: {
+    color: GloColors.blueDark,
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  shiftRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 7,
+    paddingHorizontal: 10,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#E5EBF0',
+    borderRadius: 4,
+  },
+  shiftName: {
+    color: GloColors.text,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  shiftMeta: {
+    color: GloColors.textSecondary,
+    fontSize: 11,
+  },
+  shiftStatus: {
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+
+  /* ── CRM Analytics inside Table Card ── */
+  crmContent: {
+    padding: 16,
+    gap: 12,
+  },
+  crmRefreshing: {
+    color: GloColors.textSecondary,
+    fontSize: 11,
+  },
+  crmError: {
+    color: '#B42318',
+    fontSize: 12,
+    backgroundColor: '#FEF2F2',
+    padding: 8,
+    borderRadius: 4,
+  },
+  crmSectionLabel: {
+    color: GloColors.blue,
+    fontSize: 12.5,
+    fontWeight: '700',
+    marginTop: 4,
+  },
+  crmStatRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  crmStatCard: {
+    flex: 1,
+    minWidth: 105,
+    borderWidth: 1,
+    borderColor: GloColors.border,
+    borderRadius: 6,
+    backgroundColor: GloColors.surface,
+    padding: 12,
+    alignItems: 'center',
+    gap: 4,
+  },
+  crmStatValue: {
+    color: GloColors.blue,
+    fontSize: 20,
+    fontWeight: '700',
+  },
+  crmStatLabel: {
+    color: GloColors.textSecondary,
+    fontSize: 11,
+    fontWeight: '500',
+    textAlign: 'center',
+  },
+  crmBarChart: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    height: 120,
+    gap: 8,
+    borderWidth: 1,
+    borderColor: GloColors.border,
+    borderRadius: 6,
+    backgroundColor: '#FFFFFF',
+    padding: 14,
+    paddingBottom: 28,
+  },
+  crmBarCol: {
+    flex: 1,
+    alignItems: 'center',
+    height: '100%',
+    justifyContent: 'flex-end',
+  },
+  crmBarCount: {
+    color: GloColors.textSecondary,
+    fontSize: 10,
+    marginBottom: 3,
+  },
+  crmBarTrack: {
+    width: '65%',
+    flex: 1,
+    backgroundColor: GloColors.blueSoft,
+    borderRadius: 3,
+    overflow: 'hidden',
+    justifyContent: 'flex-end',
+  },
+  crmBarFill: {
+    width: '100%',
+    backgroundColor: GloColors.blue,
+    borderRadius: 3,
+  },
+  crmBarLabel: {
+    color: GloColors.textSecondary,
+    fontSize: 10,
+    fontWeight: '600',
+    position: 'absolute',
+    bottom: -18,
+  },
+  crmSubTable: {
+    borderWidth: 1,
+    borderColor: GloColors.border,
+    borderRadius: 6,
+    overflow: 'hidden',
+  },
+  crmTopNumRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    gap: 10,
+    backgroundColor: '#FFFFFF',
+  },
+  crmTopNumRank: {
+    color: GloColors.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+    width: 24,
+  },
+  crmTopNumVal: {
+    flex: 1,
+    color: GloColors.text,
+    fontSize: 13,
+    fontWeight: '500',
+  },
+  crmTopNumBadge: {
+    backgroundColor: GloColors.blueSoft,
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: 12,
+  },
+  crmTopNumBadgeText: {
+    color: GloColors.blueDark,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  crmFootnote: {
+    color: GloColors.textMuted,
+    fontSize: 10.5,
+    textAlign: 'center',
+    marginTop: 8,
+  },
 });
