@@ -227,7 +227,8 @@ export default function AppTabs() {
             railItems[0],
             railItems[1],
             railItems[5],
-            ...(user?.role === 'supervisor' ? [railItems[6]] : [railItems[3]]),
+            railItems[3],
+            ...(user?.role === 'supervisor' ? [railItems[6]] : []),
           ].map((item) => {
             const active = item.activeMatch(pathname);
             return (
@@ -238,7 +239,7 @@ export default function AppTabs() {
                 onPress={() => handlePress(item)}
                 style={[styles.mobileItem, active && styles.mobileItemActive]}>
                 <View style={styles.railIconWrap}>
-                  <GloIcon name={item.icon} size={20} color="#FFFFFF" />
+                  <GloIcon name={item.icon} size={18} color="#FFFFFF" />
                   {Boolean(item.badge && item.badge > 0) && (
                     <View style={styles.railBadge}>
                       <Text style={styles.railBadgeText}>
@@ -247,12 +248,32 @@ export default function AppTabs() {
                     </View>
                   )}
                 </View>
-                <Text style={[styles.mobileLabel, active && styles.railLabelActive]}>
+                <Text numberOfLines={1} style={[styles.mobileLabel, active && styles.railLabelActive]}>
                   {item.label}
                 </Text>
               </Pressable>
             );
           })}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Settings"
+            onPress={() => router.push('/settings')}
+            style={[styles.mobileItem, pathname.startsWith('/settings') && styles.mobileItemActive]}>
+            <GloIcon name="settings" size={18} color="#FFFFFF" />
+            <Text numberOfLines={1} style={[styles.mobileLabel, pathname.startsWith('/settings') && styles.railLabelActive]}>
+              Settings
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Open agent profile"
+            onPress={() => setProfileOpen((v) => !v)}
+            style={styles.mobileItem}>
+            <View style={[styles.railAvatar, { width: 22, height: 22, borderRadius: 11, borderWidth: 1.5 }]}>
+              <Text style={[styles.railAvatarText, { fontSize: 9 }]}>{initials}</Text>
+            </View>
+            <Text numberOfLines={1} style={styles.mobileLabel}>Profile</Text>
+          </Pressable>
         </View>
       )}
 

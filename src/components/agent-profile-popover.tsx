@@ -1,4 +1,4 @@
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 
 import { GloIcon } from '@/components/glocom-icons';
 import { GloColors } from '@/constants/theme';
@@ -15,6 +15,9 @@ export function AgentProfilePopover({ visible, onClose }: AgentProfilePopoverPro
   const { user, signOut } = useAuth();
   const { queues } = useQueues();
   const { conversations } = useChatNotifications();
+
+  const { width } = useWindowDimensions();
+  const isMobile = width < 760;
 
   if (!visible || !user) return null;
 
@@ -58,7 +61,7 @@ export function AgentProfilePopover({ visible, onClose }: AgentProfilePopoverPro
       {/* Transparent backdrop to dismiss popover on outside click */}
       <Pressable style={styles.backdrop} onPress={onClose} />
 
-      <View style={styles.card}>
+      <View style={[styles.card, isMobile && styles.cardMobile]}>
         {/* Close × */}
         <Pressable accessibilityRole="button" accessibilityLabel="Close profile" onPress={onClose} style={styles.closeBtn}>
           <Text style={styles.closeText}>✕</Text>
@@ -190,6 +193,13 @@ const styles = StyleSheet.create({
     elevation: 14,
     zIndex: 100,
     overflow: 'hidden',
+  },
+  cardMobile: {
+    left: 12,
+    right: 12,
+    bottom: 72,
+    width: 'auto' as never,
+    maxHeight: '78%' as never,
   },
   closeBtn: {
     position: 'absolute',

@@ -2181,13 +2181,14 @@ const styles = StyleSheet.create({
   },
   pillTabs: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: 6,
   },
   pillTab: {
-    minWidth: 108,
+    minWidth: 96,
     height: 36,
-    paddingHorizontal: 18,
+    paddingHorizontal: 16,
     borderRadius: 18,
     borderWidth: 1,
     borderColor: GloColors.blue,

@@ -505,7 +505,8 @@ export default function SupervisorScreen() {
           </View>
 
           {tab === 'Live Calls' && (
-            <>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ minWidth: '100%' }}>
+              <View style={{ flex: 1, minWidth: 620 }}>
               <View style={styles.tableHeader}>
                 <Text style={[styles.th, { flex: 1.2 }]}>Agent</Text>
                 <Text style={[styles.th, { flex: 1.2 }]}>Number</Text>
@@ -554,11 +555,13 @@ export default function SupervisorScreen() {
                   </View>
                 ))
               )}
-            </>
+              </View>
+            </ScrollView>
           )}
 
           {tab === 'Staff & Shifts' && (
-            <>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ minWidth: '100%' }}>
+              <View style={{ flex: 1, minWidth: 740 }}>
               <View style={styles.tableHeader}>
                 <Text style={[styles.th, { flex: 1.3 }]}>Name</Text>
                 <Text style={[styles.th, { flex: 0.7 }]}>Agent ID</Text>
@@ -653,11 +656,13 @@ export default function SupervisorScreen() {
                   </Text>
                 </View>
               ))}
-            </>
+              </View>
+            </ScrollView>
           )}
 
           {tab === 'Inquiries' && (
-            <>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ minWidth: '100%' }}>
+              <View style={{ flex: 1, minWidth: 720 }}>
               <View style={styles.tableHeader}>
                 <Text style={[styles.th, { flex: 1.2 }]}>Contact</Text>
                 <Text style={[styles.th, { flex: 0.8 }]}>Channel</Text>
@@ -730,11 +735,13 @@ export default function SupervisorScreen() {
                   </View>
                 ))
               )}
-            </>
+              </View>
+            </ScrollView>
           )}
 
           {tab === 'All Calls' && (
-            <>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ minWidth: '100%' }}>
+              <View style={{ flex: 1, minWidth: 680 }}>
               <View style={styles.tableHeader}>
                 <Text style={[styles.th, { flex: 1.1 }]}>Agent</Text>
                 <Text style={[styles.th, { flex: 1.1 }]}>To / From</Text>
@@ -772,7 +779,8 @@ export default function SupervisorScreen() {
                   </View>
                 ))
               )}
-            </>
+              </View>
+            </ScrollView>
           )}
         </View>
       </ScrollView>
