@@ -1,8 +1,13 @@
 import { useEffect, useState } from 'react';
+import * as Linking from 'expo-linking';
+import * as WebBrowser from 'expo-web-browser';
 import { KeyboardAvoidingView, Platform, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
+import { GoogleGIcon } from '@/components/google-g-icon';
 import { apiRequest } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
+
+WebBrowser.maybeCompleteAuthSession();
 
 const blue = '#168FD0';
 const dark = '#34424B';
@@ -10,7 +15,7 @@ const muted = '#7E8A92';
 const border = '#DDE3E7';
 
 export function AuthScreen() {
-  const { signIn } = useAuth();
+  const { signIn, signInWithGoogle } = useAuth();
   const [registering, setRegistering] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
@@ -19,6 +24,7 @@ export function AuthScreen() {
   const [error, setError] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [googleSubmitting, setGoogleSubmitting] = useState(false);
 
   useEffect(() => {
     if (!successMessage) return;
@@ -48,6 +54,62 @@ export function AuthScreen() {
       setError(requestError instanceof Error ? requestError.message : 'Unable to sign in.');
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleGoogleSignIn() {
+    setError('');
+    setSuccessMessage('');
+    let clientId = process.env.EXPO_PUBLIC_GOOGLE_CLIENT_ID?.trim() || '';
+    if (!clientId) {
+      try {
+        const cfg = await apiRequest<{ googleClientId?: string }>('/auth/config');
+        clientId = cfg.googleClientId?.trim() || '';
+      } catch {
+        // Ignore and fall through to validation error
+      }
+    }
+    if (!clientId) {
+      setError('Google Sign-In is not configured yet. Add EXPO_PUBLIC_GOOGLE_CLIENT_ID in .env and GOOGLE_CLIENT_ID in server/.env.');
+      return;
+    }
+
+    setGoogleSubmitting(true);
+    try {
+      const redirectUri = Platform.OS === 'web' && typeof window !== 'undefined'
+        ? window.location.origin
+        : Linking.createURL('/');
+      const params = new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        response_type: 'token',
+        scope: 'openid email profile',
+        prompt: 'select_account',
+      });
+      const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+
+      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+        window.location.href = authUrl;
+        return;
+      }
+
+      const result = await WebBrowser.openAuthSessionAsync(authUrl, redirectUri);
+      if (result.type === 'success' && result.url) {
+        const hash = result.url.split('#')[1] || '';
+        const query = result.url.split('?')[1] || '';
+        const parsed = new URLSearchParams(hash || query);
+        const accessToken = parsed.get('access_token') || undefined;
+        const idToken = parsed.get('id_token') || undefined;
+        if (accessToken || idToken) {
+          await signInWithGoogle({ accessToken, idToken });
+        } else {
+          setError('Google sign-in did not return a token.');
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Google sign-in failed.');
+    } finally {
+      setGoogleSubmitting(false);
     }
   }
 
@@ -121,9 +183,27 @@ export function AuthScreen() {
             {registering && <Text style={styles.helper}>Use at least 12 characters.</Text>}
             {!!error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
             {!!successMessage && <Text accessibilityRole="alert" style={styles.success}>{successMessage}</Text>}
-            <Pressable accessibilityRole="button" disabled={submitting} onPress={submit} style={[styles.submit, submitting && styles.disabled]}>
+            <Pressable accessibilityRole="button" disabled={submitting || googleSubmitting} onPress={submit} style={[styles.submit, (submitting || googleSubmitting) && styles.disabled]}>
               <Text style={styles.submitText}>{submitting ? 'Please wait…' : registering ? 'Create account' : 'Sign in'}</Text>
               {!submitting && <Text style={styles.submitArrow}>→</Text>}
+            </Pressable>
+
+            <View style={styles.orDivider}>
+              <View style={styles.orLine} />
+              <Text style={styles.orText}>OR</Text>
+              <View style={styles.orLine} />
+            </View>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Continue with Google"
+              disabled={submitting || googleSubmitting}
+              onPress={() => { void handleGoogleSignIn(); }}
+              style={[styles.googleButton, (submitting || googleSubmitting) && styles.disabled]}>
+              <GoogleGIcon size={20} />
+              <Text style={styles.googleButtonText}>
+                {googleSubmitting ? 'Connecting to Google…' : 'Continue with Google'}
+              </Text>
             </Pressable>
             <Pressable onPress={() => { setError(''); setSuccessMessage(''); setRegistering((value) => !value); }} style={styles.modeToggle}>
               <Text style={styles.modeText}>{registering ? 'Already on the team? ' : 'New to Relay? '}</Text>
@@ -181,6 +261,21 @@ const styles = StyleSheet.create({
   disabled: { opacity: 0.7 },
   submitText: { color: '#071126', fontSize: 15, fontWeight: '700' },
   submitArrow: { color: '#071126', fontSize: 18, fontWeight: '700' },
+  orDivider: { flexDirection: 'row', alignItems: 'center', gap: 12, marginVertical: 2 },
+  orLine: { flex: 1, height: 1, backgroundColor: 'rgba(194,216,255,0.22)' },
+  orText: { color: '#9CB0D4', fontSize: 11, fontWeight: '700', letterSpacing: 1 },
+  googleButton: {
+    minHeight: 54,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+    borderRadius: 16,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#DADCE0',
+  },
+  googleButtonText: { color: '#1F2933', fontSize: 15, fontWeight: '600' },
   modeToggle: { flexDirection: 'row', justifyContent: 'center', paddingVertical: 7 },
   modeText: { color: '#B8C6DF', fontSize: 13 },
   modeAction: { color: '#FFFFFF', fontSize: 13, fontWeight: '700' },

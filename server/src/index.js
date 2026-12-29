@@ -517,12 +517,7 @@ app.post('/auth/register', authLimiter, asyncRoute(async (req, res) => {
   });
 }));
 
-app.post('/auth/login', authLimiter, asyncRoute(async (req, res) => {
-  const body = parse(z.object({ email: z.email().max(254), password: z.string().min(1).max(128) }).strict(), req.body);
-  const user = await User.findOne({ email: body.email.toLowerCase() }).select('+passwordHash');
-  if (!user || !(await bcrypt.compare(body.password, user.passwordHash))) {
-    return res.status(401).json({ error: 'Email or password is incorrect' });
-  }
+async function completeUserLogin(user) {
   if (supervisorEmails.has(user.email.toLowerCase())) {
     user.role = 'supervisor';
   } else if (user.role !== 'supervisor') {
@@ -553,10 +548,94 @@ app.post('/auth/login', authLimiter, asyncRoute(async (req, res) => {
     console.log(`[MANAGER NOTIFICATION] Agent logged in: ${user.displayName} (ID: ${user.agentId}, ${user.email}) at ${new Date().toLocaleTimeString()}`);
   }
 
-  return res.json({
+  return {
     token: issueSession(user),
     user: { id: user.id, displayName: user.displayName, email: user.email, role: user.role, agentId: user.agentId },
+  };
+}
+
+app.post('/auth/login', authLimiter, asyncRoute(async (req, res) => {
+  const body = parse(z.object({ email: z.email().max(254), password: z.string().min(1).max(128) }).strict(), req.body);
+  const user = await User.findOne({ email: body.email.toLowerCase() }).select('+passwordHash');
+  if (!user) {
+    return res.status(401).json({ error: 'Email or password is incorrect' });
+  }
+  if (!user.passwordHash) {
+    return res.status(401).json({ error: 'This account uses Google Sign-In. Click "Continue with Google".' });
+  }
+  if (!(await bcrypt.compare(body.password, user.passwordHash))) {
+    return res.status(401).json({ error: 'Email or password is incorrect' });
+  }
+  return res.json(await completeUserLogin(user));
+}));
+
+app.get('/auth/config', (_req, res) => {
+  return res.json({
+    googleClientId: process.env.GOOGLE_CLIENT_ID?.trim() || '',
   });
+});
+
+app.post('/auth/google', authLimiter, asyncRoute(async (req, res) => {
+  const body = parse(z.object({
+    accessToken: z.string().min(10).max(4096).optional(),
+    idToken: z.string().min(10).max(4096).optional(),
+  }).strict(), req.body);
+
+  if (!body.accessToken && !body.idToken) {
+    return res.status(400).json({ error: 'Google token is required' });
+  }
+
+  let googleProfile;
+  if (body.idToken) {
+    const resp = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(body.idToken)}`);
+    const info = await resp.json().catch(() => ({}));
+    if (!resp.ok || !info.email || info.email_verified === 'false') {
+      return res.status(401).json({ error: 'Invalid or unverified Google ID token' });
+    }
+    const configuredClientId = process.env.GOOGLE_CLIENT_ID?.trim();
+    if (configuredClientId && info.aud !== configuredClientId) {
+      return res.status(401).json({ error: 'Google token audience mismatch' });
+    }
+    googleProfile = {
+      sub: String(info.sub),
+      email: String(info.email).toLowerCase(),
+      name: String(info.name || info.email.split('@')[0]).slice(0, 80),
+    };
+  } else {
+    const resp = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${body.accessToken}` },
+    });
+    const info = await resp.json().catch(() => ({}));
+    if (!resp.ok || !info.email || info.email_verified === false) {
+      return res.status(401).json({ error: 'Invalid or unverified Google access token' });
+    }
+    googleProfile = {
+      sub: String(info.sub),
+      email: String(info.email).toLowerCase(),
+      name: String(info.name || info.email.split('@')[0]).slice(0, 80),
+    };
+  }
+
+  let user = await User.findOne({
+    $or: [{ googleId: googleProfile.sub }, { email: googleProfile.email }],
+  });
+
+  if (!user) {
+    const assignedAgentId = await nextAgentId();
+    user = await User.create({
+      displayName: googleProfile.name,
+      email: googleProfile.email,
+      authProvider: 'google',
+      googleId: googleProfile.sub,
+      role: supervisorEmails.has(googleProfile.email) ? 'supervisor' : 'agent',
+      agentId: assignedAgentId,
+      presence: { online: true, lastSeenAt: new Date() },
+    });
+  } else if (!user.googleId) {
+    user.googleId = googleProfile.sub;
+  }
+
+  return res.json(await completeUserLogin(user));
 }));
 
 app.get('/api/me', requireAuth, asyncRoute(async (req, res) => {
