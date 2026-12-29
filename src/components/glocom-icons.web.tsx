@@ -22,7 +22,8 @@ export type GloIconName =
   | 'deskPhone'
   | 'refresh'
   | 'userSilhouette'
-  | 'phoneHandset';
+  | 'phoneHandset'
+  | 'shield';
 
 type GloIconProps = {
   name: GloIconName;
@@ -362,6 +363,27 @@ function renderPaths(name: GloIconName, color: string, accentColor: string, fill
           key: 'b',
           d: 'M3.5 21.2c.6-4.5 4.2-7.1 8.5-7.1s7.9 2.6 8.5 7.1H3.5Z',
           fill: color,
+        }),
+      ];
+
+    case 'shield':
+      return [
+        createElement('path', {
+          key: 's',
+          d: 'M12 3 4.5 6.2v5.4c0 4.8 3.2 8.4 7.5 9.6 4.3-1.2 7.5-4.8 7.5-9.6V6.2L12 3Z',
+          stroke: color,
+          strokeWidth: 1.7,
+          strokeLinejoin: 'round',
+          fill: filled ? color : 'none',
+        }),
+        createElement('path', {
+          key: 'chk',
+          d: 'm8.8 12.1 2.2 2.2 4.4-4.5',
+          stroke: filled ? '#0082C8' : color,
+          strokeWidth: 1.7,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          fill: 'none',
         }),
       ];
   }

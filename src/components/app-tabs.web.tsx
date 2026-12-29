@@ -15,6 +15,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { AgentProfilePopover } from '@/components/agent-profile-popover';
 import { GloIcon, type GloIconName } from '@/components/glocom-icons';
 import { GloColors } from '@/constants/theme';
 import { useAuth } from '@/lib/auth';
@@ -24,7 +25,7 @@ type RailItem = {
   key: string;
   label: string;
   icon: GloIconName;
-  href?: '/' | '/chats' | '/contacts';
+  href?: '/' | '/chats' | '/contacts' | '/supervisor' | '/dashboard' | '/settings';
   query?: string;
   badge?: number;
   activeMatch: (pathname: string) => boolean;
@@ -38,6 +39,7 @@ export default function AppTabs() {
   const { user, signOut } = useAuth();
   const { unreadCount } = useChatNotifications();
   const [notice, setNotice] = useState('');
+  const [profileOpen, setProfileOpen] = useState(false);
 
   const railItems: RailItem[] = [
     {
@@ -65,9 +67,8 @@ export default function AppTabs() {
       key: 'dashboard',
       label: 'Dashboard',
       icon: 'dashboard',
-      href: '/',
-      query: 'CRM',
-      activeMatch: () => false,
+      href: '/dashboard',
+      activeMatch: (p) => p.startsWith('/dashboard'),
     },
     {
       key: 'conversations',
@@ -83,6 +84,17 @@ export default function AppTabs() {
       href: '/contacts',
       activeMatch: (p) => p.startsWith('/contacts'),
     },
+    ...(user?.role === 'supervisor'
+      ? [
+          {
+            key: 'supervisor',
+            label: 'Supervisor',
+            icon: 'shield' as GloIconName,
+            href: '/supervisor' as const,
+            activeMatch: (p: string) => p.startsWith('/supervisor'),
+          },
+        ]
+      : []),
   ];
 
   function handleNotice(text: string) {
@@ -95,10 +107,6 @@ export default function AppTabs() {
   function handlePress(item: RailItem) {
     if (item.key === 'email') {
       handleNotice('Email integration is coming soon.');
-      return;
-    }
-    if (item.key === 'dashboard') {
-      router.push('/?tab=CRM');
       return;
     }
     if (item.href) {
@@ -128,6 +136,9 @@ export default function AppTabs() {
         <TabTrigger name="index" href="/" />
         <TabTrigger name="chats" href="/chats" />
         <TabTrigger name="contacts" href="/contacts" />
+        <TabTrigger name="dashboard" href="/dashboard" />
+        <TabTrigger name="supervisor" href="/supervisor" />
+        <TabTrigger name="settings" href="/settings" />
       </TabList>
 
       {desktop ? (
@@ -176,10 +187,11 @@ export default function AppTabs() {
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Settings"
-              onPress={() => handleNotice(`Signed in as ${user?.email || 'agent'}`)}
+              onPress={() => router.push('/settings')}
               style={({ hovered }: { hovered?: boolean }) => [
                 styles.railUtilityBtn,
-                hovered && styles.railItemHover,
+                pathname.startsWith('/settings') && styles.railItemActive,
+                hovered && !pathname.startsWith('/settings') && styles.railItemHover,
               ]}>
               <GloIcon name="settings" size={20} color="#FFFFFF" />
             </Pressable>
@@ -199,8 +211,8 @@ export default function AppTabs() {
 
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Open profile and contacts"
-              onPress={() => router.push('/contacts')}
+              accessibilityLabel="Open agent profile"
+              onPress={() => setProfileOpen((v) => !v)}
               style={styles.railAvatarWrap}>
               <View style={styles.railAvatar}>
                 <Text style={styles.railAvatarText}>{initials}</Text>
@@ -211,7 +223,12 @@ export default function AppTabs() {
         </View>
       ) : (
         <View style={[styles.mobileBar, { paddingBottom: Math.max(insets.bottom, 6) }]}>
-          {[railItems[0], railItems[1], railItems[5], railItems[3]].map((item) => {
+          {[
+            railItems[0],
+            railItems[1],
+            railItems[5],
+            ...(user?.role === 'supervisor' ? [railItems[6]] : [railItems[3]]),
+          ].map((item) => {
             const active = item.activeMatch(pathname);
             return (
               <Pressable
@@ -244,6 +261,8 @@ export default function AppTabs() {
           <Text style={styles.noticeToastText}>{notice}</Text>
         </View>
       )}
+
+      <AgentProfilePopover visible={profileOpen} onClose={() => setProfileOpen(false)} />
     </Tabs>
   );
 }

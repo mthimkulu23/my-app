@@ -4,7 +4,8 @@ const userSchema = new mongoose.Schema({
   displayName: { type: String, required: true, trim: true, maxlength: 80 },
   email: { type: String, required: true, unique: true, lowercase: true, trim: true },
   passwordHash: { type: String, required: true, select: false },
-  role: { type: String, enum: ['customer', 'agent'], default: 'customer', required: true },
+  role: { type: String, enum: ['customer', 'agent', 'supervisor'], default: 'customer', required: true },
+  agentId: { type: String, unique: true, sparse: true, trim: true },
   presence: {
     online: { type: Boolean, default: false },
     lastSeenAt: { type: Date, default: null },
@@ -26,6 +27,8 @@ const conversationSchema = new mongoose.Schema({
   lastReadAt: { type: Map, of: Date, default: () => new Map() },
   lastInboundAt: { type: Date, default: null },
   queueName: { type: String, default: '', trim: true },
+  ticketId: { type: Number, unique: true, sparse: true },
+  subject: { type: String, default: '', trim: true, maxlength: 160 },
   status: { type: String, enum: ['waiting', 'assigned', 'closed'], default: 'waiting' },
   assignedAgentId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   customerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
@@ -42,7 +45,8 @@ const messageSchema = new mongoose.Schema({
   conversationId: { type: mongoose.Schema.Types.ObjectId, ref: 'Conversation', required: true, index: true },
   senderId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   senderName: { type: String, required: true, maxlength: 80 },
-  direction: { type: String, enum: ['internal', 'inbound', 'outbound'], default: 'internal', required: true },
+  direction: { type: String, enum: ['internal', 'inbound', 'outbound', 'system'], default: 'internal', required: true },
+  isPrivate: { type: Boolean, default: false },
   providerMessageId: { type: String, unique: true, sparse: true },
   text: { type: String, default: '', maxlength: 4000 },
   attachment: { type: attachmentSchema, default: null },
@@ -67,6 +71,8 @@ const callLogSchema = new mongoose.Schema({
   answeredAt: { type: Date, default: null },
   endedAt: { type: Date, default: null },
   durationSeconds: { type: Number, default: 0 },
+  transferredTo: { type: String, default: null },
+  transferredBy: { type: String, default: null },
 }, { timestamps: true });
 
 export const User = mongoose.model('User', userSchema);
@@ -99,3 +105,65 @@ const queueSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 export const Queue = mongoose.model('Queue', queueSchema);
+
+const counterSchema = new mongoose.Schema({
+  _id: { type: String, required: true },
+  seq: { type: Number, required: true, default: 1000 },
+});
+
+export const Counter = mongoose.model('Counter', counterSchema);
+
+const agentNoteSchema = new mongoose.Schema({
+  authorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+  authorName: { type: String, required: true, trim: true },
+  text: { type: String, required: true, trim: true, maxlength: 1000 },
+  visibility: { type: String, enum: ['personal', 'team'], default: 'team' },
+}, { timestamps: true });
+
+export const AgentNote = mongoose.model('AgentNote', agentNoteSchema);
+
+const bannedCustomerSchema = new mongoose.Schema({
+  name: { type: String, required: true, trim: true, maxlength: 120 },
+  email: { type: String, default: '', trim: true, maxlength: 254 },
+  customerId: { type: String, default: '', trim: true, maxlength: 80 },
+  ipAddress: { type: String, default: '', trim: true, maxlength: 64 },
+  startDate: { type: Date, required: true, default: Date.now },
+  endDate: { type: Date, default: null },
+  reason: { type: String, default: '', trim: true, maxlength: 300 },
+  bannedById: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  bannedByName: { type: String, required: true, trim: true },
+}, { timestamps: true });
+
+export const BannedCustomer = mongoose.model('BannedCustomer', bannedCustomerSchema);
+
+const cannedResponseSchema = new mongoose.Schema({
+  shortcut: { type: String, required: true, trim: true, maxlength: 40 },
+  title: { type: String, required: true, trim: true, maxlength: 120 },
+  body: { type: String, required: true, trim: true, maxlength: 2000 },
+  createdById: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  createdByName: { type: String, required: true, trim: true },
+}, { timestamps: true });
+
+export const CannedResponse = mongoose.model('CannedResponse', cannedResponseSchema);
+
+const whatsappTemplateSchema = new mongoose.Schema({
+  name: { type: String, required: true, trim: true, maxlength: 100 },
+  category: { type: String, enum: ['Utility', 'Support', 'Marketing'], default: 'Utility' },
+  language: { type: String, default: 'en', trim: true, maxlength: 20 },
+  body: { type: String, required: true, trim: true, maxlength: 2000 },
+  createdById: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+}, { timestamps: true });
+
+export const WhatsAppTemplate = mongoose.model('WhatsAppTemplate', whatsappTemplateSchema);
+
+const userSettingsSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, unique: true },
+  desktopNotifications: { type: Boolean, default: true },
+  soundAlerts: { type: Boolean, default: true },
+  autoAnswer: { type: Boolean, default: false },
+  ringtone: { type: String, default: 'Classic Ring', trim: true },
+  voiceAlertOnQueueWait: { type: Boolean, default: true },
+  emailSignature: { type: String, default: '', trim: true, maxlength: 1000 },
+}, { timestamps: true });
+
+export const UserSettings = mongoose.model('UserSettings', userSettingsSchema);

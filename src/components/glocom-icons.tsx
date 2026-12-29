@@ -21,7 +21,8 @@ export type GloIconName =
   | 'deskPhone'
   | 'refresh'
   | 'userSilhouette'
-  | 'phoneHandset';
+  | 'phoneHandset'
+  | 'shield';
 
 type GloIconProps = {
   name: GloIconName;
@@ -53,6 +54,7 @@ const GLYPHS: Record<GloIconName, string> = {
   refresh: '↻',
   userSilhouette: '●',
   phoneHandset: '☎',
+  shield: '🛡',
 };
 
 export function GloIcon({ name, size = 20, color = '#FFFFFF' }: GloIconProps) {

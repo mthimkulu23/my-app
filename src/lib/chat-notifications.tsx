@@ -83,6 +83,7 @@ export function ChatNotificationProvider({ children }: { children: ReactNode }) 
   const knownMessagesRef = useRef<Map<string, string>>(new Map());
   const initialLoadRef = useRef(true);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlightRef = useRef(false);
 
   const unreadCount = conversations.reduce((total, conv) => total + (conv.unread ? 1 : 0), 0);
 
@@ -111,7 +112,8 @@ export function ChatNotificationProvider({ children }: { children: ReactNode }) 
   };
 
   const refreshConversations = async () => {
-    if (!token) return;
+    if (!token || inFlightRef.current) return;
+    inFlightRef.current = true;
     try {
       const result = await apiRequest<ConversationSummary[]>('/api/conversations', {}, token);
       setConversations(result);
@@ -147,7 +149,11 @@ export function ChatNotificationProvider({ children }: { children: ReactNode }) 
       if (initialLoadRef.current) {
         initialLoadRef.current = false;
       }
-    } catch {}
+    } catch {
+      // Transient polling errors are ignored so background refresh doesn't disrupt the UI.
+    } finally {
+      inFlightRef.current = false;
+    }
   };
 
   useEffect(() => {

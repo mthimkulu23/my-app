@@ -12,6 +12,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { GloIcon, type GloIconName } from '@/components/glocom-icons';
+import { ConferenceModal, MeetingModal, VoicemailModal } from '@/components/glocom-dialogs';
 import { GloColors } from '@/constants/theme';
 import { useOnlineAgents } from '@/hooks/use-online-agents';
 import { useQueues } from '@/hooks/use-queues';
@@ -62,6 +63,9 @@ export default function ContactsScreen() {
   const [departmentOpen, setDepartmentOpen] = useState(false);
   const [activeMenu, setActiveMenu] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState('');
+  const [conferenceOpen, setConferenceOpen] = useState(false);
+  const [meetingOpen, setMeetingOpen] = useState(false);
+  const [voicemailOpen, setVoicemailOpen] = useState(false);
 
   const showToast = (msg: string) => {
     setStatusBanner(msg);
@@ -80,13 +84,13 @@ export default function ContactsScreen() {
   }, [queues, conversations]);
 
   const contacts = useMemo<ContactItem[]>(() => {
-    const agentItems: ContactItem[] = agents.map((agent, idx) => ({
+    const agentItems: ContactItem[] = agents.map((agent) => ({
       id: `agent-${agent.id}`,
       name: agent.displayName,
       initials: getInitials(agent.displayName),
       online: agent.online,
       queues: queues.filter((q) => q.agentIds.includes(agent.id)).map((q) => q.name),
-      extension: String(1001 + idx),
+      extension: agent.agentId || '—',
       kind: 'agent',
       accentColor: agent.online ? GloColors.amber : GloColors.border,
     }));
@@ -151,10 +155,10 @@ export default function ContactsScreen() {
 
   const toolbarActions: ToolbarAction[] = [
     { key: 'phone', label: 'Phone', icon: 'phone', onPress: () => router.push('/?tab=Phone') },
-    { key: 'conference', label: 'Conference', icon: 'conference', onPress: () => showToast('Conference bridge ready — open Phone to add calls.') },
-    { key: 'meeting', label: 'Meeting', icon: 'meeting', dot: true, onPress: () => showToast('No scheduled meetings right now.') },
+    { key: 'conference', label: 'Conference', icon: 'conference', onPress: () => setConferenceOpen(true) },
+    { key: 'meeting', label: 'Meeting', icon: 'meeting', dot: true, onPress: () => setMeetingOpen(true) },
     { key: 'chat', label: 'Chat', icon: 'chat', onPress: () => router.push('/chats') },
-    { key: 'voicemail', label: 'Voicemail', icon: 'voicemail', onPress: () => showToast('No new voicemails.') },
+    { key: 'voicemail', label: 'Voicemail', icon: 'voicemail', onPress: () => setVoicemailOpen(true) },
     { key: 'agentPanel', label: 'Agent Panel', icon: 'agentPanel', onPress: () => router.push('/') },
   ];
 
@@ -219,6 +223,7 @@ export default function ContactsScreen() {
             <View style={styles.profileMeta}>
               <Text style={styles.profileName}>{firstName}</Text>
               <Text style={styles.profileSubtitle}>
+                {user?.agentId ? `Agent ID: ${user.agentId} · ` : ''}
                 {unreadCount > 0
                   ? `${unreadCount} unread notification${unreadCount === 1 ? '' : 's'}`
                   : 'No notifications'}
@@ -388,6 +393,21 @@ export default function ContactsScreen() {
           ))}
         </ScrollView>
       </View>
+
+      <ConferenceModal
+        visible={conferenceOpen}
+        onClose={() => setConferenceOpen(false)}
+        onAction={showToast}
+      />
+      <MeetingModal
+        visible={meetingOpen}
+        onClose={() => setMeetingOpen(false)}
+        onAction={showToast}
+      />
+      <VoicemailModal
+        visible={voicemailOpen}
+        onClose={() => setVoicemailOpen(false)}
+      />
     </SafeAreaView>
   );
 }

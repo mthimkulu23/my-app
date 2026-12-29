@@ -243,7 +243,7 @@ export default function HomeScreen() {
   }, [token]);
 
   useEffect(() => {
-    if (workspaceTab !== 'Agents' || !token || user?.role !== 'agent') return;
+    if (workspaceTab !== 'Agents' || !token || !user || !['agent', 'supervisor'].includes(user.role)) return;
     let active = true;
     setShiftsLoading(true);
     const fetchShifts = () => {
@@ -279,11 +279,11 @@ export default function HomeScreen() {
 
   const filteredAgents = useMemo(() => {
     const q = tableSearch.trim().toLowerCase();
-    const rows = agents.map((agent, idx) => ({
+    const rows = agents.map((agent) => ({
       ...agent,
-      agentCode: String(1001 + idx),
+      agentCode: agent.agentId || '—',
       statusText: agent.online ? 'Logged In (Idle)' : 'Offline',
-      agentType: 'Callback',
+      agentType: agent.role === 'supervisor' ? 'Supervisor' : 'Callback',
     }));
     const filtered = !q
       ? rows
@@ -768,7 +768,7 @@ export default function HomeScreen() {
               ))}
 
             {/* Agent Shifts Section */}
-            {user?.role === 'agent' && (shifts.length > 0 || shiftsLoading) && (
+            {(user?.role === 'agent' || user?.role === 'supervisor') && (shifts.length > 0 || shiftsLoading) && (
               <View style={styles.shiftsSection}>
                 <Text style={styles.shiftsTitle}>Attendance & Shift Logs</Text>
                 {shiftsLoading && shifts.length === 0 ? (
@@ -1087,7 +1087,7 @@ export default function HomeScreen() {
           )}
 
           <Text style={styles.crmFootnote}>
-            Refreshes every 60 seconds · Calls tracked for {user?.displayName || 'your account'}
+            Refreshes every 60 seconds · {user?.role === 'supervisor' ? 'Global call center metrics (Supervisor view)' : `Calls tracked for ${user?.displayName || 'your account'}`}
           </Text>
         </ScrollView>
       </View>
@@ -1108,9 +1108,14 @@ export default function HomeScreen() {
         <View style={[styles.leftCol, desktop && styles.leftColDesktop]}>
           {/* Voice Queues Header */}
           <View style={styles.queueBlock}>
-            <Text style={styles.queueLabel}>
-              Voice Queues (Logged in: {joinedQueues.length})
-            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <Text style={styles.queueLabel}>
+                Voice Queues (Logged in: {joinedQueues.length})
+              </Text>
+              {user?.agentId ? (
+                <Text style={styles.myAgentIdBadge}>Agent ID: {user.agentId}</Text>
+              ) : null}
+            </View>
             <View style={styles.queueRow}>
               <Pressable
                 accessibilityRole="button"
@@ -1628,6 +1633,15 @@ const styles = StyleSheet.create({
     color: GloColors.blue,
     fontSize: 13.5,
     fontWeight: '500',
+  },
+  myAgentIdBadge: {
+    color: GloColors.blueDark,
+    backgroundColor: GloColors.blueSoft,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 10,
+    fontSize: 11,
+    fontWeight: '600',
   },
   queueRow: {
     flexDirection: 'row',

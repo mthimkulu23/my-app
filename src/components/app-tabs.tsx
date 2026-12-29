@@ -1,10 +1,12 @@
 import { NativeTabs } from 'expo-router/native-tabs';
 
 import { GloColors } from '@/constants/theme';
+import { useAuth } from '@/lib/auth';
 import { useChatNotifications } from '@/lib/chat-notifications';
 
 export default function AppTabs() {
   const { unreadCount } = useChatNotifications();
+  const { user } = useAuth();
 
   return (
     <NativeTabs
@@ -39,6 +41,32 @@ export default function AppTabs() {
           renderingMode="template"
         />
       </NativeTabs.Trigger>
+
+      <NativeTabs.Trigger name="dashboard">
+        <NativeTabs.Trigger.Label>Dashboard</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Icon
+          src={require('@/assets/images/tabIcons/home.png')}
+          renderingMode="template"
+        />
+      </NativeTabs.Trigger>
+
+      <NativeTabs.Trigger name="settings">
+        <NativeTabs.Trigger.Label>Settings</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Icon
+          src={require('@/assets/images/tabIcons/home.png')}
+          renderingMode="template"
+        />
+      </NativeTabs.Trigger>
+
+      {user?.role === 'supervisor' && (
+        <NativeTabs.Trigger name="supervisor">
+          <NativeTabs.Trigger.Label>Supervisor</NativeTabs.Trigger.Label>
+          <NativeTabs.Trigger.Icon
+            src={require('@/assets/images/tabIcons/home.png')}
+            renderingMode="template"
+          />
+        </NativeTabs.Trigger>
+      )}
     </NativeTabs>
   );
 }

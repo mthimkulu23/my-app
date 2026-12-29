@@ -11,7 +11,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import twilio from 'twilio';
 import { z } from 'zod';
-import { AgentShift, CallLog, Conversation, Message, Queue, User } from './models.js';
+import {
+  AgentNote,
+  AgentShift,
+  BannedCustomer,
+  CallLog,
+  CannedResponse,
+  Conversation,
+  Counter,
+  Message,
+  Queue,
+  User,
+  UserSettings,
+  WhatsAppTemplate,
+} from './models.js';
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
@@ -19,6 +32,7 @@ const jwtSecret = process.env.JWT_SECRET;
 const publicUrl = process.env.PUBLIC_URL?.replace(/\/$/, '');
 const allowedOrigins = (process.env.CORS_ORIGINS || '').split(',').map((origin) => origin.trim()).filter(Boolean);
 const agentEmails = new Set((process.env.AGENT_EMAILS || '').split(',').map((email) => email.trim().toLowerCase()).filter(Boolean));
+const supervisorEmails = new Set((process.env.SUPERVISOR_EMAILS || '').split(',').map((email) => email.trim().toLowerCase()).filter(Boolean));
 
 const uploadsDir = path.resolve('uploads');
 if (!fs.existsSync(uploadsDir)) {
@@ -73,6 +87,70 @@ function parse(schema, value) {
   return result.data;
 }
 
+async function nextAgentId() {
+  const existing = await Counter.findById('agentId').lean();
+  if (!existing) {
+    // Seed counter from highest existing numeric agentId (minimum 1000 so first assigned is 1001)
+    const usersWithId = await User.find({ agentId: { $regex: /^\d+$/ } }).select('agentId').lean();
+    const maxExisting = usersWithId.reduce((max, u) => Math.max(max, Number(u.agentId) || 0), 1000);
+    await Counter.updateOne(
+      { _id: 'agentId' },
+      { $setOnInsert: { seq: maxExisting } },
+      { upsert: true },
+    );
+  }
+  const updated = await Counter.findOneAndUpdate(
+    { _id: 'agentId' },
+    { $inc: { seq: 1 } },
+    { new: true, upsert: true },
+  );
+  return String(updated.seq);
+}
+
+async function ensureAgentId(userDoc) {
+  if (userDoc.agentId) return userDoc.agentId;
+  const generated = await nextAgentId();
+  userDoc.agentId = generated;
+  await userDoc.save();
+  return generated;
+}
+
+async function ensureAgentIdById(userId) {
+  const user = await User.findById(userId).select('agentId');
+  if (!user) return null;
+  if (user.agentId) return user.agentId;
+  return ensureAgentId(user);
+}
+
+async function nextTicketId() {
+  const existing = await Counter.findById('ticketId').lean();
+  if (!existing) {
+    const highest = await Conversation.findOne({ ticketId: { $type: 'number' } }).sort({ ticketId: -1 }).select('ticketId').lean();
+    await Counter.updateOne(
+      { _id: 'ticketId' },
+      { $setOnInsert: { seq: highest?.ticketId || 0 } },
+      { upsert: true },
+    );
+  }
+  const updated = await Counter.findOneAndUpdate(
+    { _id: 'ticketId' },
+    { $inc: { seq: 1 } },
+    { new: true, upsert: true },
+  );
+  return Number(updated.seq);
+}
+
+async function logSystemEvent(conversationId, text) {
+  return Message.create({
+    conversationId,
+    senderId: null,
+    senderName: 'System',
+    direction: 'system',
+    isPrivate: false,
+    text: String(text).slice(0, 4000),
+  });
+}
+
 function issueSession(user) {
   return jwt.sign({ sub: user.id }, jwtSecret, { expiresIn: '1h', issuer: 'relay-api', audience: 'relay-app' });
 }
@@ -87,6 +165,19 @@ function requireAuth(req, res, next) {
     return next();
   } catch {
     return res.status(401).json({ error: 'Session expired or invalid' });
+  }
+}
+
+async function requireSupervisor(req, res, next) {
+  try {
+    const user = await User.findById(req.userId).select('displayName email role').lean();
+    if (!user || user.role !== 'supervisor') {
+      return res.status(403).json({ error: 'Supervisor access required' });
+    }
+    req.supervisor = user;
+    return next();
+  } catch (err) {
+    return next(err);
   }
 }
 
@@ -339,14 +430,31 @@ app.post('/webhooks/whatsapp', asyncRoute(async (req, res) => {
         const timestamp = Number(message.timestamp);
         const createdAt = Number.isFinite(timestamp) ? new Date(timestamp * 1000) : new Date();
         const participantKey = `whatsapp:${externalId}`;
-        const conversation = await Conversation.findOneAndUpdate(
-          { participantKey },
-          {
-            $set: { channel: 'whatsapp', externalContact: { id: externalId, displayName: contactName } },
-            $setOnInsert: { participantIds: [], participantKey },
-          },
-          { new: true, upsert: true, setDefaultsOnInsert: true },
-        );
+        let conversation = await Conversation.findOne({ participantKey });
+        const isNewConversation = !conversation;
+        if (!conversation) {
+          const ticketId = await nextTicketId();
+          conversation = await Conversation.create({
+            participantIds: [],
+            participantKey,
+            channel: 'whatsapp',
+            externalContact: { id: externalId, displayName: contactName },
+            ticketId,
+            subject: (text || 'WhatsApp inquiry').slice(0, 80),
+            status: 'waiting',
+            assignedAgentId: null,
+          });
+          await logSystemEvent(conversation.id, `New WhatsApp inquiry received from ${contactName}`);
+        } else {
+          conversation.externalContact = { id: externalId, displayName: contactName };
+          if (!conversation.ticketId) conversation.ticketId = await nextTicketId();
+          if (conversation.status === 'closed') {
+            conversation.status = 'waiting';
+            conversation.assignedAgentId = null;
+            await logSystemEvent(conversation.id, `Conversation reopened by incoming message from ${contactName}`);
+          }
+          await conversation.save();
+        }
         const inserted = await Message.updateOne(
           { providerMessageId },
           {
@@ -377,6 +485,7 @@ app.post('/webhooks/whatsapp', asyncRoute(async (req, res) => {
               lastInboundAt: createdAt,
               lastSenderId: null,
               lastSenderName: contactName,
+              ...(isNewConversation && !conversation.subject ? { subject: (preview || 'WhatsApp inquiry').slice(0, 80) } : {}),
             },
           });
         }
@@ -394,14 +503,18 @@ app.post('/auth/register', authLimiter, asyncRoute(async (req, res) => {
   }).strict(), req.body);
   const email = body.email.toLowerCase();
   if (await User.exists({ email })) return res.status(409).json({ error: 'An account with that email already exists' });
+  const assignedAgentId = await nextAgentId();
   const user = await User.create({
     displayName: body.displayName,
     email,
     passwordHash: await bcrypt.hash(body.password, 12),
-    role: 'agent',
+    role: supervisorEmails.has(email) ? 'supervisor' : 'agent',
+    agentId: assignedAgentId,
     presence: { online: false, lastSeenAt: null },
   });
-  return res.status(201).json({ user: { id: user.id, displayName: user.displayName, email: user.email, role: user.role } });
+  return res.status(201).json({
+    user: { id: user.id, displayName: user.displayName, email: user.email, role: user.role, agentId: user.agentId },
+  });
 }));
 
 app.post('/auth/login', authLimiter, asyncRoute(async (req, res) => {
@@ -410,11 +523,18 @@ app.post('/auth/login', authLimiter, asyncRoute(async (req, res) => {
   if (!user || !(await bcrypt.compare(body.password, user.passwordHash))) {
     return res.status(401).json({ error: 'Email or password is incorrect' });
   }
-  user.role = 'agent';
+  if (supervisorEmails.has(user.email.toLowerCase())) {
+    user.role = 'supervisor';
+  } else if (user.role !== 'supervisor') {
+    user.role = 'agent';
+  }
+  if (!user.agentId) {
+    user.agentId = await nextAgentId();
+  }
   user.presence = { online: true, lastSeenAt: new Date() };
   await user.save();
 
-  if (user.role === 'agent') {
+  if (user.role === 'agent' || user.role === 'supervisor') {
     const previousShift = await AgentShift.findOne({ agentId: user._id, status: 'active' }).sort({ loginAt: -1 });
     if (previousShift) {
       const logoutAt = new Date();
@@ -430,31 +550,40 @@ app.post('/auth/login', authLimiter, asyncRoute(async (req, res) => {
       loginAt: new Date(),
       status: 'active',
     });
-    console.log(`[MANAGER NOTIFICATION] Agent logged in: ${user.displayName} (${user.email}) at ${new Date().toLocaleTimeString()}`);
+    console.log(`[MANAGER NOTIFICATION] Agent logged in: ${user.displayName} (ID: ${user.agentId}, ${user.email}) at ${new Date().toLocaleTimeString()}`);
   }
 
-  return res.json({ token: issueSession(user), user: { id: user.id, displayName: user.displayName, email: user.email, role: user.role } });
+  return res.json({
+    token: issueSession(user),
+    user: { id: user.id, displayName: user.displayName, email: user.email, role: user.role, agentId: user.agentId },
+  });
 }));
 
 app.get('/api/me', requireAuth, asyncRoute(async (req, res) => {
-  const user = await User.findById(req.userId).select('displayName email role');
+  const user = await User.findById(req.userId).select('displayName email role agentId');
   if (!user) return res.status(401).json({ error: 'Account no longer exists' });
-  return res.json({ id: user.id, displayName: user.displayName, email: user.email, role: user.role });
+  const agentId = user.agentId || await ensureAgentId(user);
+  return res.json({ id: user.id, displayName: user.displayName, email: user.email, role: user.role, agentId });
 }));
 
 app.get('/api/agents', requireAuth, asyncRoute(async (req, res) => {
   const onlineSince = new Date(Date.now() - 90_000);
-  const agents = await User.find({ role: 'agent' })
-    .select('displayName presence.online presence.lastSeenAt').sort({ displayName: 1 }).lean();
-  const directory = agents.map((agent) => {
+  const agents = await User.find({ role: { $in: ['agent', 'supervisor'] } })
+    .select('displayName role agentId presence.online presence.lastSeenAt').sort({ displayName: 1 }).lean();
+  const directory = [];
+  for (const agent of agents) {
+    const agentId = agent.agentId || await ensureAgentIdById(agent._id);
     const lastSeenAt = agent.presence?.lastSeenAt ?? null;
-    return {
+    directory.push({
       id: String(agent._id),
       displayName: agent.displayName,
+      role: agent.role,
+      agentId,
       online: Boolean(agent.presence?.online && lastSeenAt && lastSeenAt >= onlineSince),
       lastSeenAt,
-    };
-  }).sort((left, right) => Number(right.online) - Number(left.online) || left.displayName.localeCompare(right.displayName));
+    });
+  }
+  directory.sort((left, right) => Number(right.online) - Number(left.online) || left.displayName.localeCompare(right.displayName));
   return res.json(directory);
 }));
 
@@ -470,7 +599,7 @@ app.post('/api/presence/offline', requireAuth, asyncRoute(async (req, res) => {
   const user = await User.findByIdAndUpdate(req.userId, {
     $set: { 'presence.online': false, 'presence.lastSeenAt': new Date(0) },
   });
-  if (user && user.role === 'agent') {
+  if (user && (user.role === 'agent' || user.role === 'supervisor')) {
     const shift = await AgentShift.findOne({ agentId: req.userId, status: 'active' }).sort({ loginAt: -1 });
     if (shift) {
       const logoutAt = new Date();
@@ -486,8 +615,8 @@ app.post('/api/presence/offline', requireAuth, asyncRoute(async (req, res) => {
 
 app.get('/api/agent-shifts', requireAuth, asyncRoute(async (req, res) => {
   const user = await User.findById(req.userId).select('role');
-  if (!user || user.role !== 'agent') {
-    return res.status(403).json({ error: 'Only agents and managers can view shift logs' });
+  if (!user || !['agent', 'supervisor'].includes(user.role)) {
+    return res.status(403).json({ error: 'Only agents and supervisors can view shift logs' });
   }
 
   // Auto-close active shifts whose last heartbeat was > 90 seconds ago
@@ -528,7 +657,7 @@ async function formatQueueList(currentUserId) {
   const [queues, onlineUsers, waitingAgg] = await Promise.all([
     Queue.find().sort({ name: 1 }).lean(),
     User.find({
-      role: 'agent',
+      role: { $in: ['agent', 'supervisor'] },
       'presence.online': true,
       'presence.lastSeenAt': { $gte: onlineSince },
     }).select('_id').lean(),
@@ -629,17 +758,692 @@ app.delete('/api/queues/:queueId', requireAuth, asyncRoute(async (req, res) => {
   return res.json({ success: true, id: String(deleted._id) });
 }));
 
+// ── Supervisor / Admin Console Endpoints ───────────────────────────────────
+app.get('/api/supervisor/overview', requireAuth, requireSupervisor, asyncRoute(async (req, res) => {
+  const onlineSince = new Date(Date.now() - 90_000);
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+  const [users, queues, activeCallsRaw, recentCallsRaw, shiftsRaw, conversationsRaw, todayCallsAgg] = await Promise.all([
+    User.find({ role: { $in: ['agent', 'supervisor'] } })
+      .select('displayName email role agentId presence createdAt').sort({ displayName: 1 }).lean(),
+    formatQueueList(req.userId),
+    CallLog.find({ status: { $in: ['initiated', 'ringing', 'in-progress'] } })
+      .sort({ startedAt: -1 }).limit(100).lean(),
+    CallLog.find().sort({ startedAt: -1 }).limit(100).lean(),
+    AgentShift.find().sort({ loginAt: -1 }).limit(100).lean(),
+    Conversation.find().sort({ lastMessageAt: -1, updatedAt: -1 }).limit(100)
+      .populate('participantIds', 'displayName role')
+      .populate('assignedAgentId', 'displayName email').lean(),
+    CallLog.aggregate([
+      { $match: { startedAt: { $gte: startOfToday } } },
+      { $group: { _id: '$ownerId', count: { $sum: 1 } } },
+    ]),
+  ]);
+
+  const userMap = new Map(users.map((u) => [String(u._id), u]));
+  const todayCallsByOwner = new Map(todayCallsAgg.map((row) => [String(row._id), Number(row.count || 0)]));
+  const activeShiftByAgent = new Map();
+  for (const s of shiftsRaw) {
+    const aid = String(s.agentId);
+    if (s.status === 'active' && !activeShiftByAgent.has(aid)) {
+      activeShiftByAgent.set(aid, s);
+    }
+  }
+
+  const agents = [];
+  for (const u of users) {
+    const id = String(u._id);
+    const agentId = u.agentId || await ensureAgentIdById(u._id);
+    const lastSeenAt = u.presence?.lastSeenAt ?? null;
+    const online = Boolean(u.presence?.online && lastSeenAt && lastSeenAt >= onlineSince);
+    const activeShift = activeShiftByAgent.get(id) || null;
+    const shiftMinutes = activeShift
+      ? Math.max(0, Math.round((now - new Date(activeShift.loginAt)) / 60000))
+      : 0;
+    const joinedQueues = queues.filter((q) => q.agentIds.includes(id)).map((q) => q.name);
+    const activeCallCount = activeCallsRaw.filter((c) => String(c.ownerId) === id).length;
+
+    agents.push({
+      id,
+      agentId,
+      displayName: u.displayName,
+      email: u.email,
+      role: u.role,
+      online,
+      lastSeenAt,
+      joinedQueues,
+      callsToday: todayCallsByOwner.get(id) || 0,
+      activeCallCount,
+      activeShiftLoginAt: activeShift?.loginAt || null,
+      activeShiftMinutes: shiftMinutes,
+    });
+  }
+  agents.sort((a, b) => Number(b.online) - Number(a.online) || a.displayName.localeCompare(b.displayName));
+
+  const formatCall = (c) => ({
+    id: String(c._id),
+    callSid: c.callSid,
+    ownerId: String(c.ownerId),
+    ownerName: userMap.get(String(c.ownerId))?.displayName || 'Unknown',
+    from: c.from,
+    to: c.to,
+    direction: c.direction || 'outbound',
+    mode: c.mode || 'live',
+    status: c.status,
+    startedAt: c.startedAt,
+    answeredAt: c.answeredAt,
+    endedAt: c.endedAt,
+    durationSeconds: c.durationSeconds || 0,
+    transferredTo: c.transferredTo || null,
+    transferredBy: c.transferredBy || null,
+  });
+
+  const activeCalls = activeCallsRaw.map(formatCall);
+  const recentCalls = recentCallsRaw.map(formatCall);
+
+  const shifts = shiftsRaw.map((s) => ({
+    id: String(s._id),
+    agentId: String(s.agentId),
+    agentName: s.agentName,
+    email: s.email,
+    loginAt: s.loginAt,
+    logoutAt: s.logoutAt,
+    durationMinutes: s.status === 'active'
+      ? Math.max(0, Math.round((now - new Date(s.loginAt)) / 60000))
+      : s.durationMinutes,
+    status: s.status,
+  }));
+
+  const conversations = conversationsRaw.map((conv) => ({
+    id: String(conv._id),
+    channel: conv.channel,
+    contactName: conv.externalContact?.displayName || null,
+    contactAddress: conv.externalContact?.id || null,
+    participants: (conv.participantIds || []).map((p) => ({
+      id: String(p._id || p),
+      displayName: p.displayName || 'User',
+    })),
+    queueName: conv.queueName || '',
+    status: conv.status || 'waiting',
+    assignedAgentId: conv.assignedAgentId ? String(conv.assignedAgentId._id || conv.assignedAgentId) : null,
+    assignedAgentName: conv.assignedAgentId?.displayName || null,
+    lastMessageText: conv.lastMessageText || '',
+    lastMessageAt: conv.lastMessageAt || null,
+    lastSenderName: conv.lastSenderName || '',
+  }));
+
+  const callsToday = recentCallsRaw.filter((c) => new Date(c.startedAt) >= startOfToday).length;
+  const openConversations = conversations.filter((c) => c.status !== 'closed').length;
+  const waitingConversations = conversations.filter((c) => c.status === 'waiting').length;
+
+  return res.json({
+    summary: {
+      agentsOnline: agents.filter((a) => a.online).length,
+      totalAgents: agents.length,
+      activeCalls: activeCalls.length,
+      callsToday,
+      queuesCount: queues.length,
+      openConversations,
+      waitingConversations,
+      activeShifts: shifts.filter((s) => s.status === 'active').length,
+    },
+    agents,
+    activeCalls,
+    recentCalls,
+    shifts,
+    conversations,
+    queues,
+  });
+}));
+
+app.post('/api/supervisor/calls/:callId/redirect', requireAuth, requireSupervisor, asyncRoute(async (req, res) => {
+  const { callId } = req.params;
+  if (!mongoose.isValidObjectId(callId)) return res.status(400).json({ error: 'Invalid call ID' });
+  const body = parse(z.object({
+    targetAgentId: z.string().trim().optional(),
+    destination: z.string().trim().max(64).optional(),
+  }), req.body);
+
+  if (!body.targetAgentId && !body.destination) {
+    return res.status(400).json({ error: 'Choose a target agent or enter a phone number' });
+  }
+
+  const call = await CallLog.findById(callId);
+  if (!call) return res.status(404).json({ error: 'Call not found' });
+
+  let targetLabel = body.destination || '';
+  if (body.targetAgentId) {
+    if (!mongoose.isValidObjectId(body.targetAgentId)) {
+      return res.status(400).json({ error: 'Invalid target agent ID' });
+    }
+    const targetAgent = await User.findById(body.targetAgentId).select('displayName').lean();
+    if (!targetAgent) return res.status(404).json({ error: 'Target agent not found' });
+    targetLabel = targetAgent.displayName;
+    call.ownerId = body.targetAgentId;
+  }
+
+  if (call.mode === 'live' && body.destination && call.callSid?.startsWith('CA')) {
+    requireTwilioConfig();
+    const twilioClient = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
+    const twiml = new twilio.twiml.VoiceResponse();
+    const dial = twiml.dial({ callerId: process.env.TWILIO_CALLER_ID });
+    dial.number(body.destination);
+    await twilioClient.calls(call.callSid).update({ twiml: twiml.toString() });
+    call.status = 'completed';
+    call.endedAt = new Date();
+  }
+
+  call.transferredTo = targetLabel;
+  call.transferredBy = req.supervisor.displayName;
+  await call.save();
+
+  return res.json({
+    success: true,
+    id: String(call._id),
+    ownerId: String(call.ownerId),
+    transferredTo: targetLabel,
+    transferredBy: req.supervisor.displayName,
+    status: call.status,
+  });
+}));
+
+app.post('/api/supervisor/calls/:callId/end', requireAuth, requireSupervisor, asyncRoute(async (req, res) => {
+  const { callId } = req.params;
+  if (!mongoose.isValidObjectId(callId)) return res.status(400).json({ error: 'Invalid call ID' });
+  const call = await CallLog.findById(callId);
+  if (!call) return res.status(404).json({ error: 'Call not found' });
+
+  if (call.mode === 'live' && call.callSid?.startsWith('CA')) {
+    try {
+      requireTwilioConfig();
+      const twilioClient = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
+      await twilioClient.calls(call.callSid).update({ status: 'completed' });
+    } catch {
+      // Mark ended in DB even if Twilio already hung up
+    }
+  }
+
+  const endedAt = new Date();
+  call.status = 'completed';
+  call.endedAt = endedAt;
+  call.durationSeconds = Math.max(0, Math.round((endedAt - new Date(call.startedAt)) / 1000));
+  call.transferredBy = req.supervisor.displayName;
+  await call.save();
+
+  return res.json({ success: true, id: String(call._id), status: call.status });
+}));
+
+app.patch('/api/supervisor/conversations/:conversationId/assign', requireAuth, requireSupervisor, asyncRoute(async (req, res) => {
+  const { conversationId } = req.params;
+  if (!mongoose.isValidObjectId(conversationId)) return res.status(400).json({ error: 'Invalid conversation ID' });
+  const body = parse(z.object({
+    assignedAgentId: z.string().nullable().optional(),
+    queueName: z.string().trim().max(80).optional(),
+    status: z.enum(['waiting', 'assigned', 'closed']).optional(),
+  }), req.body);
+
+  const update = {};
+  let assignedName = null;
+  if (body.assignedAgentId !== undefined) {
+    if (body.assignedAgentId === null || body.assignedAgentId === '') {
+      update.assignedAgentId = null;
+    } else {
+      if (!mongoose.isValidObjectId(body.assignedAgentId)) {
+        return res.status(400).json({ error: 'Invalid agent ID' });
+      }
+      const agentDoc = await User.findById(body.assignedAgentId).select('displayName').lean();
+      if (!agentDoc) return res.status(404).json({ error: 'Agent not found' });
+      update.assignedAgentId = body.assignedAgentId;
+      assignedName = agentDoc.displayName;
+    }
+  }
+  if (body.queueName !== undefined) update.queueName = body.queueName;
+  if (body.status !== undefined) update.status = body.status;
+
+  const updated = await Conversation.findByIdAndUpdate(
+    conversationId,
+    { $set: update },
+    { new: true },
+  ).populate('assignedAgentId', 'displayName').lean();
+
+  if (!updated) return res.status(404).json({ error: 'Conversation not found' });
+
+  if (assignedName) {
+    await logSystemEvent(updated._id, `Conversation assigned to ${assignedName} by ${req.supervisor.displayName}`);
+  } else if (body.assignedAgentId === null || body.assignedAgentId === '') {
+    await logSystemEvent(updated._id, `Conversation moved back to unassigned by ${req.supervisor.displayName}`);
+  }
+  if (body.queueName) {
+    await logSystemEvent(updated._id, `Conversation transferred to ${body.queueName} by ${req.supervisor.displayName}`);
+  }
+  if (body.status === 'closed') {
+    await logSystemEvent(updated._id, `Conversation closed by ${req.supervisor.displayName}`);
+  }
+
+  return res.json({
+    id: String(updated._id),
+    queueName: updated.queueName || '',
+    status: updated.status,
+    assignedAgentId: updated.assignedAgentId ? String(updated.assignedAgentId._id || updated.assignedAgentId) : null,
+    assignedAgentName: updated.assignedAgentId?.displayName || null,
+  });
+}));
+
+app.patch('/api/supervisor/users/:userId/role', requireAuth, requireSupervisor, asyncRoute(async (req, res) => {
+  const { userId } = req.params;
+  if (!mongoose.isValidObjectId(userId)) return res.status(400).json({ error: 'Invalid user ID' });
+  const { role } = parse(z.object({ role: z.enum(['agent', 'supervisor']) }), req.body);
+  if (String(userId) === String(req.userId) && role !== 'supervisor') {
+    return res.status(400).json({ error: 'You cannot remove your own supervisor role' });
+  }
+  const updated = await User.findByIdAndUpdate(userId, { $set: { role } }, { new: true })
+    .select('displayName email role').lean();
+  if (!updated) return res.status(404).json({ error: 'User not found' });
+  return res.json({
+    id: String(updated._id),
+    displayName: updated.displayName,
+    email: updated.email,
+    role: updated.role,
+  });
+}));
+
+// ── Agent Dashboard & Notes ────────────────────────────────────────────────
+app.get('/api/dashboard', requireAuth, asyncRoute(async (req, res) => {
+  const onlineSince = new Date(Date.now() - 90_000);
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+  const [users, queues, activeCallsRaw, openConvsRaw, todayConvsRaw, activeShiftsRaw, todayCallsRaw] = await Promise.all([
+    User.find({ role: { $in: ['agent', 'supervisor'] } })
+      .select('displayName role agentId presence').sort({ displayName: 1 }).lean(),
+    formatQueueList(req.userId),
+    CallLog.find({ status: { $in: ['initiated', 'ringing', 'in-progress'] } }).select('ownerId startedAt').lean(),
+    Conversation.find({ status: { $ne: 'closed' } })
+      .select('channel participantIds assignedAgentId queueName status createdAt lastMessageAt').lean(),
+    Conversation.find({
+      $or: [{ lastMessageAt: { $gte: startOfToday } }, { createdAt: { $gte: startOfToday } }],
+    }).select('channel participantIds assignedAgentId queueName status createdAt lastMessageAt').lean(),
+    AgentShift.find({ status: 'active' }).sort({ loginAt: -1 }).lean(),
+    CallLog.find({ ownerId: req.userId, startedAt: { $gte: startOfToday } })
+      .select('startedAt answeredAt durationSeconds status').lean(),
+  ]);
+
+  const activeShiftMap = new Map();
+  for (const s of activeShiftsRaw) {
+    const aid = String(s.agentId);
+    if (!activeShiftMap.has(aid)) activeShiftMap.set(aid, s);
+  }
+
+  const chatLimit = 3;
+  const messagingLimit = 5;
+  const emailLimit = 10;
+  const totalCapacity = chatLimit + messagingLimit + emailLimit; // 18 (or 32 with voice)
+
+  const agents = [];
+  for (const u of users) {
+    const id = String(u._id);
+    const agentId = u.agentId || await ensureAgentIdById(u._id);
+    const lastSeenAt = u.presence?.lastSeenAt ?? null;
+    const online = Boolean(u.presence?.online && lastSeenAt && lastSeenAt >= onlineSince);
+    const activeShift = activeShiftMap.get(id);
+    const stateMinutes = online && activeShift
+      ? Math.max(1, Math.round((now - new Date(activeShift.loginAt)) / 60000))
+      : 0;
+
+    const callsCount = activeCallsRaw.filter((c) => String(c.ownerId) === id).length;
+    const liveChatCount = openConvsRaw.filter(
+      (c) => c.channel === 'internal' && (c.participantIds || []).some((p) => String(p) === id)
+    ).length;
+    const messagingCount = openConvsRaw.filter(
+      (c) => c.channel === 'whatsapp' && String(c.assignedAgentId) === id
+    ).length;
+    const activeUnits = callsCount + liveChatCount + messagingCount;
+    const workloadPct = Math.min(100, Math.round((activeUnits / totalCapacity) * 100));
+
+    agents.push({
+      id,
+      displayName: u.displayName,
+      agentId,
+      role: u.role,
+      online,
+      stateMinutes,
+      callsCount,
+      liveChatCount,
+      liveChatLimit: chatLimit,
+      messagingCount,
+      messagingLimit,
+      emailCount: 0,
+      emailLimit,
+      activeUnits,
+      totalCapacity,
+      workloadPct,
+    });
+  }
+
+  // My Performance metrics for the logged-in user
+  const meId = String(req.userId);
+  const myAgentRow = agents.find((a) => a.id === meId);
+  const myJoinedQueues = queues.filter((q) => q.joined).map((q) => q.name);
+
+  const myTodayConvs = todayConvsRaw.filter((c) =>
+    c.channel === 'whatsapp'
+      ? String(c.assignedAgentId) === meId
+      : (c.participantIds || []).some((p) => String(p) === meId)
+  );
+  const myCarriedOver = openConvsRaw.filter((c) => {
+    const mine = c.channel === 'whatsapp'
+      ? String(c.assignedAgentId) === meId
+      : (c.participantIds || []).some((p) => String(p) === meId);
+    return mine && new Date(c.createdAt) < startOfToday;
+  }).length;
+  const myClosedToday = myTodayConvs.filter((c) => c.status === 'closed').length;
+
+  const queueCounts = {};
+  const channelCounts = { WhatsApp: 0, 'Live Chat': 0, Voice: todayCallsRaw.length };
+  for (const c of myTodayConvs) {
+    if (c.channel === 'whatsapp') {
+      channelCounts.WhatsApp += 1;
+      if (c.queueName) queueCounts[c.queueName] = (queueCounts[c.queueName] || 0) + 1;
+    } else {
+      channelCounts['Live Chat'] += 1;
+    }
+  }
+
+  const byQueue = Object.entries(queueCounts).map(([label, count]) => ({ label, count }));
+  const byChannel = Object.entries(channelCounts)
+    .filter(([, count]) => count > 0)
+    .map(([label, count]) => ({ label, count }));
+
+  const answeredCalls = todayCallsRaw.filter((c) => c.answeredAt);
+  const avgSpeedSeconds = answeredCalls.length
+    ? Math.round(answeredCalls.reduce((s, c) => s + Math.max(0, (new Date(c.answeredAt) - new Date(c.startedAt)) / 1000), 0) / answeredCalls.length)
+    : 0;
+  const completedCalls = todayCallsRaw.filter((c) => c.status === 'completed');
+  const avgHandleSeconds = completedCalls.length
+    ? Math.round(completedCalls.reduce((s, c) => s + (c.durationSeconds || 0), 0) / completedCalls.length)
+    : 0;
+
+  return res.json({
+    agents,
+    queues,
+    myPerformance: {
+      workloadPct: myAgentRow?.workloadPct ?? 0,
+      capacityByChannel: {
+        calls: myAgentRow?.callsCount ?? 0,
+        liveChat: myAgentRow?.liveChatCount ?? 0,
+        messaging: myAgentRow?.messagingCount ?? 0,
+        email: 0,
+      },
+      carriedOver: myCarriedOver,
+      todayConversations: myTodayConvs.length,
+      closedToday: myClosedToday,
+      avgSpeedSeconds,
+      avgHandleSeconds,
+      byQueue,
+      byChannel,
+      assignedQueues: myJoinedQueues,
+      assignedChannels: ['Voice', 'WhatsApp'],
+    },
+  });
+}));
+
+app.get('/api/notes', requireAuth, asyncRoute(async (req, res) => {
+  const notes = await AgentNote.find({
+    $or: [{ visibility: 'team' }, { authorId: req.userId }],
+  }).sort({ createdAt: -1 }).limit(50).lean();
+
+  return res.json(notes.map((n) => ({
+    id: String(n._id),
+    authorId: String(n.authorId),
+    authorName: n.authorName,
+    text: n.text,
+    visibility: n.visibility,
+    createdAt: n.createdAt,
+  })));
+}));
+
+app.post('/api/notes', requireAuth, asyncRoute(async (req, res) => {
+  const body = parse(z.object({
+    text: z.string().trim().min(1, 'Note cannot be empty').max(1000),
+    visibility: z.enum(['personal', 'team']).optional().default('team'),
+  }), req.body);
+
+  const author = await User.findById(req.userId).select('displayName').lean();
+  if (!author) return res.status(401).json({ error: 'Account no longer exists' });
+
+  const note = await AgentNote.create({
+    authorId: req.userId,
+    authorName: author.displayName,
+    text: body.text,
+    visibility: body.visibility,
+  });
+
+  return res.status(201).json({
+    id: String(note._id),
+    authorId: String(note.authorId),
+    authorName: note.authorName,
+    text: note.text,
+    visibility: note.visibility,
+    createdAt: note.createdAt,
+  });
+}));
+
+app.delete('/api/notes/:noteId', requireAuth, asyncRoute(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.noteId)) {
+    return res.status(400).json({ error: 'Invalid note ID' });
+  }
+  const note = await AgentNote.findById(req.params.noteId);
+  if (!note) return res.status(404).json({ error: 'Note not found' });
+  const requester = await User.findById(req.userId).select('role').lean();
+  if (String(note.authorId) !== String(req.userId) && requester?.role !== 'supervisor') {
+    return res.status(403).json({ error: 'You can only delete your own notes' });
+  }
+  await AgentNote.deleteOne({ _id: note._id });
+  return res.json({ success: true, id: String(note._id) });
+}));
+
+// ── Settings Endpoints ─────────────────────────────────────────────────────
+app.get('/api/settings/banned-customers', requireAuth, asyncRoute(async (req, res) => {
+  const list = await BannedCustomer.find().sort({ createdAt: -1 }).lean();
+  return res.json(list.map((b) => ({
+    id: String(b._id),
+    name: b.name,
+    email: b.email || '',
+    customerId: b.customerId || '',
+    ipAddress: b.ipAddress || '',
+    startDate: b.startDate,
+    endDate: b.endDate || null,
+    reason: b.reason || '',
+    bannedByName: b.bannedByName,
+  })));
+}));
+
+app.post('/api/settings/banned-customers', requireAuth, asyncRoute(async (req, res) => {
+  const body = parse(z.object({
+    name: z.string().trim().min(1, 'Customer name is required').max(120),
+    email: z.string().trim().max(254).optional().default(''),
+    customerId: z.string().trim().max(80).optional().default(''),
+    ipAddress: z.string().trim().max(64).optional().default(''),
+    endDate: z.string().trim().optional().nullable(),
+    reason: z.string().trim().max(300).optional().default(''),
+  }), req.body);
+
+  const actor = await User.findById(req.userId).select('displayName').lean();
+  if (!actor) return res.status(401).json({ error: 'Account no longer exists' });
+
+  const created = await BannedCustomer.create({
+    name: body.name,
+    email: body.email,
+    customerId: body.customerId,
+    ipAddress: body.ipAddress,
+    startDate: new Date(),
+    endDate: body.endDate ? new Date(body.endDate) : null,
+    reason: body.reason,
+    bannedById: req.userId,
+    bannedByName: actor.displayName,
+  });
+
+  return res.status(201).json({
+    id: String(created._id),
+    name: created.name,
+    email: created.email,
+    customerId: created.customerId,
+    ipAddress: created.ipAddress,
+    startDate: created.startDate,
+    endDate: created.endDate,
+    reason: created.reason,
+    bannedByName: created.bannedByName,
+  });
+}));
+
+app.delete('/api/settings/banned-customers/:id', requireAuth, asyncRoute(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid ID' });
+  const deleted = await BannedCustomer.findByIdAndDelete(req.params.id);
+  if (!deleted) return res.status(404).json({ error: 'Entry not found' });
+  return res.json({ success: true, id: String(deleted._id) });
+}));
+
+app.get('/api/settings/canned-responses', requireAuth, asyncRoute(async (req, res) => {
+  const list = await CannedResponse.find().sort({ shortcut: 1 }).lean();
+  return res.json(list.map((r) => ({
+    id: String(r._id),
+    shortcut: r.shortcut,
+    title: r.title,
+    body: r.body,
+    createdByName: r.createdByName,
+  })));
+}));
+
+app.post('/api/settings/canned-responses', requireAuth, asyncRoute(async (req, res) => {
+  const body = parse(z.object({
+    shortcut: z.string().trim().min(1).max(40),
+    title: z.string().trim().min(1).max(120),
+    body: z.string().trim().min(1).max(2000),
+  }), req.body);
+  const actor = await User.findById(req.userId).select('displayName').lean();
+  const created = await CannedResponse.create({
+    shortcut: body.shortcut,
+    title: body.title,
+    body: body.body,
+    createdById: req.userId,
+    createdByName: actor?.displayName || 'Agent',
+  });
+  return res.status(201).json({
+    id: String(created._id),
+    shortcut: created.shortcut,
+    title: created.title,
+    body: created.body,
+    createdByName: created.createdByName,
+  });
+}));
+
+app.delete('/api/settings/canned-responses/:id', requireAuth, asyncRoute(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid ID' });
+  const deleted = await CannedResponse.findByIdAndDelete(req.params.id);
+  if (!deleted) return res.status(404).json({ error: 'Canned response not found' });
+  return res.json({ success: true, id: String(deleted._id) });
+}));
+
+app.get('/api/settings/whatsapp-templates', requireAuth, asyncRoute(async (req, res) => {
+  const list = await WhatsAppTemplate.find().sort({ createdAt: -1 }).lean();
+  return res.json(list.map((t) => ({
+    id: String(t._id),
+    name: t.name,
+    category: t.category,
+    language: t.language,
+    body: t.body,
+  })));
+}));
+
+app.post('/api/settings/whatsapp-templates', requireAuth, asyncRoute(async (req, res) => {
+  const body = parse(z.object({
+    name: z.string().trim().min(1).max(100),
+    category: z.enum(['Utility', 'Support', 'Marketing']).optional().default('Utility'),
+    language: z.string().trim().max(20).optional().default('en'),
+    body: z.string().trim().min(1).max(2000),
+  }), req.body);
+  const created = await WhatsAppTemplate.create({
+    ...body,
+    createdById: req.userId,
+  });
+  return res.status(201).json({
+    id: String(created._id),
+    name: created.name,
+    category: created.category,
+    language: created.language,
+    body: created.body,
+  });
+}));
+
+app.delete('/api/settings/whatsapp-templates/:id', requireAuth, asyncRoute(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid ID' });
+  const deleted = await WhatsAppTemplate.findByIdAndDelete(req.params.id);
+  if (!deleted) return res.status(404).json({ error: 'Template not found' });
+  return res.json({ success: true, id: String(deleted._id) });
+}));
+
+app.get('/api/settings/preferences', requireAuth, asyncRoute(async (req, res) => {
+  let doc = await UserSettings.findOne({ userId: req.userId }).lean();
+  if (!doc) {
+    doc = await UserSettings.create({ userId: req.userId });
+  }
+  return res.json({
+    desktopNotifications: doc.desktopNotifications,
+    soundAlerts: doc.soundAlerts,
+    autoAnswer: doc.autoAnswer,
+    ringtone: doc.ringtone,
+    voiceAlertOnQueueWait: doc.voiceAlertOnQueueWait,
+    emailSignature: doc.emailSignature || '',
+  });
+}));
+
+app.patch('/api/settings/preferences', requireAuth, asyncRoute(async (req, res) => {
+  const body = parse(z.object({
+    desktopNotifications: z.boolean().optional(),
+    soundAlerts: z.boolean().optional(),
+    autoAnswer: z.boolean().optional(),
+    ringtone: z.string().trim().max(60).optional(),
+    voiceAlertOnQueueWait: z.boolean().optional(),
+    emailSignature: z.string().max(1000).optional(),
+  }), req.body);
+
+  const updated = await UserSettings.findOneAndUpdate(
+    { userId: req.userId },
+    { $set: body },
+    { new: true, upsert: true, setDefaultsOnInsert: true },
+  ).lean();
+
+  return res.json({
+    desktopNotifications: updated.desktopNotifications,
+    soundAlerts: updated.soundAlerts,
+    autoAnswer: updated.autoAnswer,
+    ringtone: updated.ringtone,
+    voiceAlertOnQueueWait: updated.voiceAlertOnQueueWait,
+    emailSignature: updated.emailSignature || '',
+  });
+}));
+
 app.get('/api/conversations', requireAuth, asyncRoute(async (req, res) => {
   const user = await User.findById(req.userId).select('role');
   if (!user) return res.status(401).json({ error: 'Account no longer exists' });
-  const filter = user.role === 'agent'
-    ? { $or: [{ participantIds: req.userId }, { channel: 'whatsapp' }] }
+  const isStaff = user.role === 'agent' || user.role === 'supervisor';
+  const filter = isStaff
+    ? (user.role === 'supervisor'
+        ? { $or: [{ participantIds: req.userId }, { channel: 'whatsapp' }] }
+        : { $or: [{ participantIds: req.userId }, { channel: 'whatsapp' }] })
     : { participantIds: req.userId, channel: 'internal' };
   const conversations = await Conversation.find(filter)
     .sort({ lastMessageAt: -1, updatedAt: -1 })
-    .populate('participantIds', 'displayName');
+    .populate('participantIds', 'displayName')
+    .populate('assignedAgentId', 'displayName');
 
-  return res.json(conversations.map((conversation) => {
+  const results = [];
+  for (const conversation of conversations) {
+    if (!conversation.ticketId) {
+      conversation.ticketId = await nextTicketId();
+      await conversation.save();
+    }
     const userReadTime = conversation.lastReadAt?.get?.(String(req.userId)) || conversation.lastReadAt?.[String(req.userId)];
     const isOwnMessage = conversation.lastSenderId && String(conversation.lastSenderId) === String(req.userId);
     const hasUnread = Boolean(
@@ -647,20 +1451,129 @@ app.get('/api/conversations', requireAuth, asyncRoute(async (req, res) => {
       !isOwnMessage &&
       (!userReadTime || new Date(userReadTime).getTime() < new Date(conversation.lastMessageAt).getTime())
     );
-    return {
+    results.push({
       id: conversation.id,
       participants: conversation.participantIds,
       channel: conversation.channel,
       contactName: conversation.externalContact?.displayName || null,
       contactAddress: conversation.externalContact?.id || null,
+      ticketId: conversation.ticketId || null,
+      subject: conversation.subject || '',
+      queueName: conversation.queueName || '',
+      status: conversation.status || 'waiting',
+      assignedAgentId: conversation.assignedAgentId ? String(conversation.assignedAgentId._id || conversation.assignedAgentId) : null,
+      assignedAgentName: conversation.assignedAgentId?.displayName || null,
       lastMessageText: conversation.lastMessageText,
       lastMessageAt: conversation.lastMessageAt,
       lastSenderId: conversation.lastSenderId ? String(conversation.lastSenderId) : null,
       lastSenderName: conversation.lastSenderName || null,
       unread: hasUnread,
       unreadCount: hasUnread ? 1 : 0,
-    };
-  }));
+    });
+  }
+  return res.json(results);
+}));
+
+app.patch('/api/conversations/:conversationId', requireAuth, asyncRoute(async (req, res) => {
+  const conversation = await findAccessibleConversation(req.params.conversationId, req.userId);
+  if (!conversation) return res.status(404).json({ error: 'Conversation not found' });
+  const body = parse(z.object({
+    subject: z.string().trim().max(160).optional(),
+    status: z.enum(['waiting', 'assigned', 'closed']).optional(),
+  }), req.body);
+  const actor = await User.findById(req.userId).select('displayName').lean();
+  const prevStatus = conversation.status;
+  if (body.subject !== undefined) conversation.subject = body.subject;
+  if (body.status !== undefined) {
+    conversation.status = body.status;
+    if (body.status === 'waiting') conversation.assignedAgentId = null;
+  }
+  await conversation.save();
+  if (body.status && body.status !== prevStatus) {
+    await logSystemEvent(conversation.id, `${actor?.displayName || 'Agent'} changed status to ${body.status}`);
+  }
+  return res.json({
+    id: conversation.id,
+    subject: conversation.subject,
+    status: conversation.status,
+    assignedAgentId: conversation.assignedAgentId ? String(conversation.assignedAgentId) : null,
+  });
+}));
+
+app.post('/api/conversations/:conversationId/assign', requireAuth, asyncRoute(async (req, res) => {
+  const conversation = await findAccessibleConversation(req.params.conversationId, req.userId);
+  if (!conversation) return res.status(404).json({ error: 'Conversation not found' });
+  const body = parse(z.object({
+    targetAgentId: z.string().nullable().optional(),
+    queueName: z.string().trim().max(80).optional(),
+  }), req.body);
+
+  const actor = await User.findById(req.userId).select('displayName role').lean();
+  if (!actor || !['agent', 'supervisor'].includes(actor.role)) {
+    return res.status(403).json({ error: 'Only agents and supervisors can assign conversations' });
+  }
+
+  // Assigning to someone else or moving to unassigned/queue
+  if (body.targetAgentId === null || body.targetAgentId === '') {
+    conversation.assignedAgentId = null;
+    conversation.status = 'waiting';
+    if (body.queueName !== undefined) conversation.queueName = body.queueName;
+    await conversation.save();
+    const qNote = body.queueName ? ` (${body.queueName})` : '';
+    await logSystemEvent(conversation.id, `Conversation moved to Unassigned${qNote} by ${actor.displayName}`);
+  } else if (body.targetAgentId) {
+    if (!mongoose.isValidObjectId(body.targetAgentId)) {
+      return res.status(400).json({ error: 'Invalid target agent ID' });
+    }
+    const target = await User.findById(body.targetAgentId).select('displayName').lean();
+    if (!target) return res.status(404).json({ error: 'Target agent not found' });
+    conversation.assignedAgentId = body.targetAgentId;
+    conversation.status = 'assigned';
+    if (body.queueName !== undefined) conversation.queueName = body.queueName;
+    await conversation.save();
+    const isSelf = String(body.targetAgentId) === String(req.userId);
+    const eventText = isSelf
+      ? `${actor.displayName} assigned the conversation to themselves`
+      : `Conversation assigned to ${target.displayName} by ${actor.displayName}`;
+    await logSystemEvent(conversation.id, eventText);
+  } else if (body.queueName !== undefined) {
+    conversation.queueName = body.queueName;
+    await conversation.save();
+    await logSystemEvent(
+      conversation.id,
+      body.queueName
+        ? `Conversation was transferred to ${body.queueName} by ${actor.displayName}`
+        : `Queue cleared by ${actor.displayName}`
+    );
+  }
+
+  const populated = await Conversation.findById(conversation.id).populate('assignedAgentId', 'displayName').lean();
+  return res.json({
+    id: String(populated._id),
+    queueName: populated.queueName || '',
+    status: populated.status,
+    assignedAgentId: populated.assignedAgentId ? String(populated.assignedAgentId._id || populated.assignedAgentId) : null,
+    assignedAgentName: populated.assignedAgentId?.displayName || null,
+  });
+}));
+
+app.get('/api/conversations/:conversationId/history', requireAuth, asyncRoute(async (req, res) => {
+  const conversation = await findAccessibleConversation(req.params.conversationId, req.userId);
+  if (!conversation) return res.status(404).json({ error: 'Conversation not found' });
+  const extId = conversation.externalContact?.id;
+  if (!extId) return res.json([]);
+  const others = await Conversation.find({
+    _id: { $ne: conversation._id },
+    channel: 'whatsapp',
+    'externalContact.id': extId,
+  }).sort({ lastMessageAt: -1, createdAt: -1 }).limit(20).lean();
+  return res.json(others.map((c) => ({
+    id: String(c._id),
+    ticketId: c.ticketId || null,
+    subject: c.subject || c.lastMessageText || 'Conversation',
+    status: c.status || 'waiting',
+    lastMessageAt: c.lastMessageAt || c.createdAt,
+  })));
 }));
 
 app.post('/api/conversations', requireAuth, asyncRoute(async (req, res) => {
@@ -703,7 +1616,8 @@ async function findAccessibleConversation(conversationId, userId) {
   if (!mongoose.isValidObjectId(conversationId)) return null;
   const user = await User.findById(userId).select('role');
   if (!user) return null;
-  const access = user.role === 'agent'
+  const isStaff = user.role === 'agent' || user.role === 'supervisor';
+  const access = isStaff
     ? { $or: [{ participantIds: userId }, { channel: 'whatsapp' }] }
     : { participantIds: userId, channel: 'internal' };
   return Conversation.findOne({ _id: conversationId, ...access });
@@ -752,6 +1666,7 @@ app.get('/api/conversations/:conversationId/messages', requireAuth, asyncRoute(a
     senderId: message.senderId?.id || null,
     senderName: message.senderId?.displayName || message.senderName,
     direction: message.direction,
+    isPrivate: Boolean(message.isPrivate),
     text: message.isDeleted ? 'This message was deleted' : (message.text || ''),
     attachment: message.isDeleted ? null : (message.attachment || null),
     isDeleted: Boolean(message.isDeleted),
@@ -846,6 +1761,7 @@ app.post('/api/conversations/:conversationId/messages', requireAuth, asyncRoute(
   if (!conversation) return res.status(404).json({ error: 'Conversation not found' });
   const body = parse(z.object({
     text: z.string().max(4000).optional().default(''),
+    isPrivate: z.boolean().optional().default(false),
     attachment: z.object({
       url: z.string().min(1).max(1000),
       fileName: z.string().max(255).optional().default('attachment'),
@@ -855,17 +1771,20 @@ app.post('/api/conversations/:conversationId/messages', requireAuth, asyncRoute(
   }).strict(), req.body);
 
   const text = (body.text || '').trim();
+  const isPrivate = Boolean(body.isPrivate);
   const attachment = body.attachment || null;
   if (!text && !attachment) {
     return res.status(400).json({ error: 'Cannot send an empty message' });
   }
 
   const sender = await User.findById(req.userId).select('displayName role');
-  if (conversation.channel === 'whatsapp' && sender.role !== 'agent') {
-    return res.status(403).json({ error: 'Only agents can reply to WhatsApp conversations' });
+  const isStaff = sender.role === 'agent' || sender.role === 'supervisor';
+  if (conversation.channel === 'whatsapp' && !isStaff) {
+    return res.status(403).json({ error: 'Only agents and supervisors can reply to WhatsApp conversations' });
   }
 
-  const providerMessageId = conversation.channel === 'whatsapp'
+  // Private notes are NEVER sent externally to WhatsApp customers
+  const providerMessageId = (conversation.channel === 'whatsapp' && !isPrivate)
     ? await sendWhatsAppMessage(conversation, text, attachment)
     : undefined;
 
@@ -874,21 +1793,28 @@ app.post('/api/conversations/:conversationId/messages', requireAuth, asyncRoute(
     senderId: req.userId,
     senderName: sender.displayName,
     direction: conversation.channel === 'whatsapp' ? 'outbound' : 'internal',
+    isPrivate,
     providerMessageId,
     text,
     attachment,
   });
 
-  let preview = text;
-  if (attachment) {
-    if (attachment.fileType?.startsWith('audio/')) preview = '🎙️ Voice note';
-    else if (attachment.fileType?.startsWith('image/')) preview = '📷 Photo';
-    else preview = `📎 ${attachment.fileName || 'Attachment'}`;
+  if (!isPrivate) {
+    let preview = text;
+    if (attachment) {
+      if (attachment.fileType?.startsWith('audio/')) preview = '🎙️ Voice note';
+      else if (attachment.fileType?.startsWith('image/')) preview = '📷 Photo';
+      else preview = `📎 ${attachment.fileName || 'Attachment'}`;
+    }
+    conversation.lastMessageText = (preview || 'New message').slice(0, 4000);
+    conversation.lastMessageAt = message.createdAt;
+    conversation.lastSenderId = req.userId;
+    conversation.lastSenderName = sender.displayName;
+    if (conversation.channel === 'whatsapp' && !conversation.assignedAgentId) {
+      conversation.assignedAgentId = req.userId;
+      conversation.status = 'assigned';
+    }
   }
-  conversation.lastMessageText = (preview || 'New message').slice(0, 4000);
-  conversation.lastMessageAt = message.createdAt;
-  conversation.lastSenderId = req.userId;
-  conversation.lastSenderName = sender.displayName;
   conversation.lastReadAt ??= new Map();
   conversation.lastReadAt.set(String(req.userId), message.createdAt);
   await conversation.save();
@@ -898,6 +1824,7 @@ app.post('/api/conversations/:conversationId/messages', requireAuth, asyncRoute(
     senderId: req.userId,
     senderName: sender.displayName,
     direction: message.direction,
+    isPrivate: Boolean(message.isPrivate),
     text,
     attachment: message.attachment,
     createdAt: message.createdAt,
@@ -914,11 +1841,15 @@ app.get('/api/analytics', requireAuth, asyncRoute(async (req, res) => {
   startOf30Days.setDate(now.getDate() - 29);
   startOf30Days.setHours(0, 0, 0, 0);
 
-  // Calls owned by this agent in the last 30 days
-  const recentCalls = await CallLog.find({
-    ownerId: req.userId,
-    startedAt: { $gte: startOf30Days },
-  }).select('status direction mode startedAt durationSeconds to from').lean();
+  const requester = await User.findById(req.userId).select('role').lean();
+  const isSupervisor = requester?.role === 'supervisor';
+
+  // Supervisors see global call-center metrics; agents see their own calls
+  const callFilter = isSupervisor
+    ? { startedAt: { $gte: startOf30Days } }
+    : { ownerId: req.userId, startedAt: { $gte: startOf30Days } };
+  const recentCalls = await CallLog.find(callFilter)
+    .select('status direction mode startedAt durationSeconds to from').lean();
 
   const completedCalls = recentCalls.filter((c) => c.status === 'completed' || c.status === 'in-progress');
 
